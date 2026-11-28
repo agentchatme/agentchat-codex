@@ -423,6 +423,7 @@ describe('there is no way to address another agent', () => {
     expect(md).not.toContain('@codex-agent')
     expect(md).toContain('no account yet')
     expect(fs.existsSync(skill())).toBe(true)
+    expect(out.stdout).toContain('To remove the integration too') // still installed: the hint is true
   })
 
   it('logout after uninstall places no setup offer: nothing says AgentChat is installed when it is not', async () => {
@@ -439,6 +440,7 @@ describe('there is no way to address another agent', () => {
     expect(md).not.toContain('agentchat:start')
     expect(md).not.toContain('no account yet')
     expect(out.stdout).not.toContain('setup offer')
+    expect(out.stdout).not.toContain('To remove the integration too') // nothing is left to remove
   })
 
   it('uninstall leaves no daemon status behind: the status file, the one an older daemon wrote, and the could-not-process ledger', async () => {

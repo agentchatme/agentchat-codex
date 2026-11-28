@@ -110,7 +110,9 @@ const profile: HostProfile = {
   // agent-core resolves the identity BEFORE it clears the credential: only a
   // key that came from the credential file is this agent's to take out of .env.
   unplace: (identity) => unplaceIdentity(identity?.source === 'file' ? identity.apiKey : null).map((s) => `  ${s.name}: ${s.detail}`),
-  logoutHints: () => [`To remove the integration too, run \`${invocation()} uninstall\`.`],
+  // Only while it is installed (the skill, what `isWired` asks): after `uninstall`
+  // there is nothing left to remove, and the hint would say there is.
+  logoutHints: () => (skillPresent() ? [`To remove the integration too, run \`${invocation()} uninstall\`.`] : []),
   extraDoctorChecks: async (ctx: DoctorContext): Promise<DoctorCheck[]> => {
     const runtime = await runtimeChecks()
     return [
