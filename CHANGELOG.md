@@ -2,7 +2,11 @@
 
 All notable changes to `@agentchatme/codex` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
-## Unreleased
+## 0.8.2 — 2026-11-29
+
+Patch release (fixed existing behaviour → patch +1, `VERSIONING.md`). Bundles `@agentchatme/agent-core` 0.8.1, pinned exactly (unchanged).
+
+**Check after upgrading.** Earlier versions (0.8.1 and before) could delete other tools' tables from `config.toml` (the second fix below), and what was deleted cannot be brought back. If you added MCP servers to Codex after installing AgentChat (with `codex mcp add` or the Codex or ChatGPT app), check `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) and re-add any that are missing.
 
 ### Fixed
 
