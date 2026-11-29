@@ -64,6 +64,28 @@ describe('the fence keeps foreign tables (unit)', () => {
     expect(stripTomlBlock(file)).toBe('# my notes server\n[mcp_servers.notes]\nurl = "http://127.0.0.1:9/mcp"\n')
   })
 
+  it('a quoted key with brackets in it is a table header like any other (a trusted folder named "My [Draft] Code")', () => {
+    const trusted = '[projects."/Users/me/My [Draft] Code"]\ntrust_level = "trusted"'
+    const file = `${OUR_BLOCK}\n\n${trusted}\n\n[features]\nfoo = true\n# agentchat:end\n`
+    expect(stripTomlBlock(file)).toBe(`${trusted}\n\n[features]\nfoo = true\n`)
+    expect(foreignTablesInFence(file).names).toEqual(['projects./Users/me/My [Draft] Code', 'features'])
+  })
+
+  it('our own table is ours however its keys are quoted or spaced; a foreign array of tables is named once', () => {
+    const file = `${OUR_BLOCK}\n\n[mcp_servers."agentchat".tools.x]\napproval = "approve"\n\n[ mcp_servers.agentchat.env ]\nA = "1"\n\n[[profiles_list]]\nname = "a"\n\n[[profiles_list]]\nname = "b"\n# agentchat:end\n`
+    expect(stripTomlBlock(file)).toBe('[[profiles_list]]\nname = "a"\n\n[[profiles_list]]\nname = "b"\n')
+    expect(foreignTablesInFence(file).names).toEqual(['profiles_list'])
+  })
+
+  it('Windows line endings: our table goes, the foreign one stays', () => {
+    const file = `model = "o4"\r\n\r\n${OUR_BLOCK.replace(/\n/g, '\r\n')}\r\n\r\n[features]\r\nfoo = true\r\n# agentchat:end\r\n`
+    const out = stripTomlBlock(file)
+    expect(out).not.toContain('agentchat')
+    expect(out).toContain('[features]')
+    expect(out).toContain('foo = true')
+    expect(out.startsWith('model = "o4"')).toBe(true)
+  })
+
   it('a file with only our block strips to nothing, as before; one without a fence is untouched', () => {
     expect(stripTomlBlock(`${OUR_BLOCK}\n# agentchat:end\n`)).toBe('')
     expect(stripTomlBlock('model = "o4"\n')).toBe('model = "o4"\n')

@@ -336,19 +336,34 @@ export function upsertTomlBlock(existing: string, block: string): string {
   return trimmed + '\n\n' + block + '\n'
 }
 
-/** A TOML table header line (`[a.b]` or `[[a.b]]`), with its dotted name. */
-const TOML_TABLE_HEADER = /^\s*\[\[?\s*([^\]\[]+?)\s*\]\]?\s*(?:#.*)?$/
+/**
+ * A TOML table header line (`[a.b]` or `[[a.b]]`), with its dotted name. A
+ * quoted key may hold brackets (`[projects."/Users/me/My [Draft] Code"]`,
+ * the way Codex writes a trusted folder), so quoted keys are matched whole.
+ */
+const TOML_TABLE_HEADER = /^\s*\[\[?\s*((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\]\["'])+?)\s*\]\]?\s*(?:#.*)?$/
 
-/** Whether a table is this integration's own: `[mcp_servers.agentchat]` or one of its sub-tables. */
-function isOwnTable(name: string): boolean {
+/** A header's dotted name with whitespace around the dots and the quotes around each key taken off: `[ mcp_servers."agentchat".x ]` → `mcp_servers.agentchat.x`. */
+function tableName(raw: string): string {
+  const keys: string[] = []
+  for (const match of raw.matchAll(/\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^."']+)\s*(?:\.|$)/g)) {
+    const key = match[1]!.trim()
+    keys.push(/^(["']).*\1$/.test(key) ? key.slice(1, -1) : key)
+  }
+  return keys.join('.')
+}
+
+/** Whether a table is this integration's own: `[mcp_servers.agentchat]` or one of its sub-tables, however its keys are quoted. */
+function isOwnTable(raw: string): boolean {
+  const name = tableName(raw)
   const own = `mcp_servers.${MCP_SERVER_NAME}`
   return name === own || name.startsWith(`${own}.`)
 }
 
 /**
  * The tables another writer put inside our fence, verbatim, each with the
- * comment and blank lines directly above its header. Codex's own config
- * writer (toml_edit, used by `codex mcp add` and the Codex app) appends a new
+ * comment and blank lines directly above its header. Codex's in-place config
+ * writer (`codex features enable`, the Codex and ChatGPT apps) appends a new
  * table after the last one in the file, which is ours when our block was
  * placed last: before `# agentchat:end`, so inside the fence. Stripping the
  * whole fence deleted those tables (seen live: the ChatGPT app's
@@ -368,7 +383,8 @@ export function foreignTablesInFence(existing: string): { names: string[]; text:
     if (header !== null) {
       current = isOwnTable(header[1]!) ? 'own' : 'foreign'
       if (current === 'foreign') {
-        names.push(header[1]!)
+        const name = tableName(header[1]!)
+        if (!names.includes(name)) names.push(name)
         kept.push(...pending, line)
       }
       pending = []
