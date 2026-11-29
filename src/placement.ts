@@ -317,9 +317,9 @@ export function mcpBlock(apiBase: string, helper: string): string {
 
 /** The `http_headers_helper` value inside our fence, or undefined. */
 export function fencedHelperCommand(config: string): string | undefined {
-  const start = config.indexOf(TOML_START)
-  const end = config.indexOf(TOML_END)
-  if (start < 0 || end <= start) return undefined
+  const fence = fenceRange(config)
+  if (fence === null) return undefined
+  const { start, end } = fence
   const line = /^http_headers_helper = ("(?:[^"\\]|\\.)*")\s*$/m.exec(config.slice(start, end))
   if (line === null) return undefined
   try {
@@ -370,10 +370,9 @@ function isOwnTable(raw: string): boolean {
  * `[mcp_servers.node_repl]`, Nov 28).
  */
 export function foreignTablesInFence(existing: string): { names: string[]; text: string } {
-  const startIdx = existing.indexOf(TOML_START)
-  const endIdx = existing.indexOf(TOML_END)
-  if (startIdx < 0 || endIdx < 0 || endIdx <= startIdx) return { names: [], text: '' }
-  const inner = existing.slice(startIdx + TOML_START.length, endIdx).split(/\r?\n/)
+  const fence = fenceRange(existing)
+  if (fence === null) return { names: [], text: '' }
+  const inner = existing.slice(fence.start + TOML_START.length, fence.end).split(/\r?\n/)
   const names: string[] = []
   const kept: string[] = []
   let current: 'own' | 'foreign' = 'own' // the lines before any header are our comments
@@ -403,20 +402,74 @@ export function foreignTablesInFence(existing: string): { names: string[]; text:
   return { names, text }
 }
 
+/** Our fence: the first start line and the first end line after it, or null. */
+function fenceRange(text: string): { start: number; end: number } | null {
+  const start = text.indexOf(TOML_START)
+  if (start < 0) return null
+  const end = text.indexOf(TOML_END, start + TOML_START.length)
+  return end < 0 ? null : { start, end }
+}
+
 /**
- * The file without our fenced block. Only our own table goes: anything another
- * writer put inside the fence (foreignTablesInFence) stays, where the block
- * was, outside any fence.
+ * The file without anything of ours:
+ * - our fenced block, keeping any table another writer put inside the fence
+ *   (foreignTablesInFence) where the block was;
+ * - our entry where `codex mcp add` / `codex mcp remove` left it: they rewrite
+ *   every `[mcp_servers.*]` table, drop our start fence and comments, move
+ *   `http_headers` to a sub-table and leave `# agentchat:end` below the last
+ *   table (seen with Codex 0.169). An unfenced `[mcp_servers.agentchat]` is
+ *   ours when it runs this identity home's headers helper; one written by hand
+ *   (anything else) stays;
+ * - a fence line left on its own.
  */
-export function stripTomlBlock(existing: string): string {
-  const startIdx = existing.indexOf(TOML_START)
-  const endIdx = existing.indexOf(TOML_END)
-  if (startIdx < 0 || endIdx < 0 || endIdx <= startIdx) return existing
-  const foreign = foreignTablesInFence(existing).text
-  const before = existing.slice(0, startIdx).replace(/\n+$/, '')
-  const after = existing.slice(endIdx + TOML_END.length).replace(/^\n+/, '')
-  const parts = [before, foreign, after.replace(/\n+$/, '')].filter((part) => part.length > 0)
-  return parts.length === 0 ? '' : parts.join('\n\n') + '\n'
+export function stripTomlBlock(existing: string, helperPath: string = headersHelperPathFor(identityHome())): string {
+  let text = existing
+  const fence = fenceRange(text)
+  if (fence !== null) {
+    const foreign = foreignTablesInFence(text).text
+    const before = text.slice(0, fence.start).replace(/\n+$/, '')
+    const after = text.slice(fence.end + TOML_END.length).replace(/^\n+/, '')
+    const parts = [before, foreign, after.replace(/\n+$/, '')].filter((part) => part.length > 0)
+    text = parts.length === 0 ? '' : parts.join('\n\n') + '\n'
+  }
+  const unfenced = withoutOwnUnfencedServer(text, helperPath)
+  const lines = unfenced.split(/\r?\n/)
+  const kept = lines.filter((line) => line.trim() !== TOML_START && line.trim() !== TOML_END)
+  if (kept.length === lines.length && unfenced === text) return existing === text ? existing : text
+  const out = kept.join('\n').replace(/^\n+/, '').replace(/\s+$/, '')
+  return out.length === 0 ? '' : out + '\n'
+}
+
+/** Whether an unfenced `[mcp_servers.agentchat]` runs this identity home's headers helper: our entry, rewritten by Codex. */
+export function hasOwnUnfencedServer(text: string, helperPath: string = headersHelperPathFor(identityHome())): boolean {
+  return withoutOwnUnfencedServer(text, helperPath) !== text
+}
+
+/** The text without our `[mcp_servers.agentchat]` table and its sub-tables, when (outside any fence) it names our helper. */
+function withoutOwnUnfencedServer(text: string, helperPath: string): string {
+  if (fenceRange(text) !== null) return text // only ever called on fence-free text
+  const segments: { own: boolean; lines: string[] }[] = [{ own: false, lines: [] }]
+  let pending: string[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const header = TOML_TABLE_HEADER.exec(line)
+    if (header !== null) {
+      segments.push({ own: isOwnTable(header[1]!), lines: [...pending, line] })
+      pending = []
+      continue
+    }
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) {
+      pending.push(line)
+      continue
+    }
+    segments[segments.length - 1]!.lines.push(...pending, line)
+    pending = []
+  }
+  segments[segments.length - 1]!.lines.push(...pending)
+  const ownText = segments.filter((seg) => seg.own).map((seg) => seg.lines.join('\n')).join('\n')
+  const names = [helperPath, helperPath.replace(/\\/g, '\\\\')]
+  if (ownText.length === 0 || !names.some((name) => ownText.includes(name))) return text
+  return segments.filter((seg) => !seg.own).map((seg) => seg.lines.join('\n')).join('\n')
 }
 
 /**
@@ -477,7 +530,8 @@ export function inspectMcpBlock(apiBase: string): McpBlockState {
   if (hasUnfencedAgentchatServer(config)) return 'foreign'
   const helper = fencedHelperCommand(config)
   if (helper !== undefined && headersHelperState(helper, identityHome()) === 'current' && config.includes(mcpBlock(apiBase, helper))) return 'current'
-  return config.includes(TOML_START) ? 'stale' : 'missing'
+  // Our entry, rewritten by `codex mcp add/remove` (no fence): replaced on the next placement.
+  return config.includes(TOML_START) || hasOwnUnfencedServer(config) ? 'stale' : 'missing'
 }
 
 export function placeMcp(apiBase: string, apiKey?: string): PlacementStep {

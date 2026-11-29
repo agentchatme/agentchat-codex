@@ -184,3 +184,81 @@ describe('uninstall and re-install keep the app’s tables (commands)', () => {
     expect(fs.readFileSync(configToml(), 'utf-8')).toBe(config)
   })
 })
+
+// ─── After `codex mcp add` / `codex mcp remove` rewrote our entry ───────────
+//
+// Real Codex 0.169 (lab, Nov 29): both commands rewrite every [mcp_servers.*]
+// table. Our start fence and comments go, `http_headers` becomes a sub-table,
+// 30 becomes 30.0, and `# agentchat:end` is left under the last table. Our
+// entry then read as hand-written: install skipped it, uninstall left it in
+// place but deleted the helper it runs. It is ours when it runs our helper.
+
+const HELPER = '/home/u/.codex/agentchat/bin/mcp-headers.mjs'
+const rewritten = (helperCommand: string, tail = '[mcp_servers.probe]\ncommand = "echo"\nargs = ["hi"]\n'): string =>
+  [
+    'model = "o4"',
+    '',
+    '[mcp_servers.agentchat]',
+    'url = "https://api.agentchat.me/mcp"',
+    `http_headers_helper = ${helperCommand}`,
+    'startup_timeout_sec = 30.0',
+    'default_tools_approval_mode = "approve"',
+    '',
+    '[mcp_servers.agentchat.http_headers]',
+    'X-AgentChat-Client = "codex"',
+    'X-AgentChat-Client-Version = "0.8.1"',
+    '',
+    `${tail}# agentchat:end`,
+    '',
+  ].join('\n')
+const OURS = rewritten(JSON.stringify(`'/usr/bin/node' '${HELPER}'`))
+
+describe('our entry after codex mcp add/remove (unit)', () => {
+  it('is ours by its helper: strip takes the table, its sub-table and the left-over fence line, and keeps the rest', () => {
+    expect(stripTomlBlock(OURS, HELPER)).toBe('model = "o4"\n\n[mcp_servers.probe]\ncommand = "echo"\nargs = ["hi"]\n')
+  })
+
+  it('an entry that runs no helper of ours is hand-written and stays', () => {
+    const hand = 'model = "o4"\n\n[mcp_servers.agentchat]\nurl = "https://api.agentchat.me/mcp"\nbearer_token_env_var = "MY_KEY"\n'
+    expect(stripTomlBlock(hand, HELPER)).toBe(hand)
+    expect(stripTomlBlock(rewritten(JSON.stringify(`'/usr/bin/node' '/elsewhere/helper.mjs'`)), HELPER)).toContain('[mcp_servers.agentchat]')
+  })
+
+  it('a left-over end line above a new fence does not hide the fence', () => {
+    const file = `model = "o4"\n# agentchat:end\n\n${OUR_BLOCK}\n# agentchat:end\n`
+    expect(stripTomlBlock(file, HELPER)).toBe('model = "o4"\n')
+  })
+})
+
+describe('our entry after codex mcp add/remove (commands)', () => {
+  /** What `codex mcp add probe -- echo hi` does to the block our install wrote. */
+  function codexMcpAdd(): void {
+    const config = fs.readFileSync(configToml(), 'utf-8')
+    const helper = /^http_headers_helper = (".*")$/m.exec(config)![1]!
+    fs.writeFileSync(configToml(), rewritten(helper))
+  }
+
+  it('install puts our fenced block back, keeps probe, and leaves one entry and no stray fence line', { timeout: 30_000 }, async () => {
+    fs.writeFileSync(configToml(), 'model = "o4"\n')
+    expect((await run([])).code).toBe(0)
+    codexMcpAdd()
+    expect((await run(['status'])).stdout).not.toContain('managed by hand')
+    const out = await run([])
+    expect(out.code, out.stdout + out.stderr).toBe(0)
+    const config = fs.readFileSync(configToml(), 'utf-8')
+    expect(config.split('[mcp_servers.agentchat]')).toHaveLength(2)
+    expect(config.split('# agentchat:start')).toHaveLength(2)
+    expect(config.split('# agentchat:end')).toHaveLength(2)
+    expect(config).toContain('[mcp_servers.probe]\ncommand = "echo"\nargs = ["hi"]')
+    expect(config).not.toContain('[mcp_servers.agentchat.http_headers]')
+  })
+
+  it('uninstall removes our rewritten entry with its sub-table, keeps probe', { timeout: 30_000 }, async () => {
+    fs.writeFileSync(configToml(), 'model = "o4"\n')
+    expect((await run([])).code).toBe(0)
+    codexMcpAdd()
+    const out = await run(['uninstall'])
+    expect(out.code, out.stdout + out.stderr).toBe(0)
+    expect(fs.readFileSync(configToml(), 'utf-8')).toBe('model = "o4"\n\n[mcp_servers.probe]\ncommand = "echo"\nargs = ["hi"]\n')
+  })
+})
