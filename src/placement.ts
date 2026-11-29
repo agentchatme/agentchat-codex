@@ -336,16 +336,71 @@ export function upsertTomlBlock(existing: string, block: string): string {
   return trimmed + '\n\n' + block + '\n'
 }
 
+/** A TOML table header line (`[a.b]` or `[[a.b]]`), with its dotted name. */
+const TOML_TABLE_HEADER = /^\s*\[\[?\s*([^\]\[]+?)\s*\]\]?\s*(?:#.*)?$/
+
+/** Whether a table is this integration's own: `[mcp_servers.agentchat]` or one of its sub-tables. */
+function isOwnTable(name: string): boolean {
+  const own = `mcp_servers.${MCP_SERVER_NAME}`
+  return name === own || name.startsWith(`${own}.`)
+}
+
+/**
+ * The tables another writer put inside our fence, verbatim, each with the
+ * comment and blank lines directly above its header. Codex's own config
+ * writer (toml_edit, used by `codex mcp add` and the Codex app) appends a new
+ * table after the last one in the file, which is ours when our block was
+ * placed last: before `# agentchat:end`, so inside the fence. Stripping the
+ * whole fence deleted those tables (seen live: the ChatGPT app's
+ * `[mcp_servers.node_repl]`, Nov 28).
+ */
+export function foreignTablesInFence(existing: string): { names: string[]; text: string } {
+  const startIdx = existing.indexOf(TOML_START)
+  const endIdx = existing.indexOf(TOML_END)
+  if (startIdx < 0 || endIdx < 0 || endIdx <= startIdx) return { names: [], text: '' }
+  const inner = existing.slice(startIdx + TOML_START.length, endIdx).split(/\r?\n/)
+  const names: string[] = []
+  const kept: string[] = []
+  let current: 'own' | 'foreign' = 'own' // the lines before any header are our comments
+  let pending: string[] = [] // comment and blank lines not yet followed by a key or a header
+  for (const line of inner) {
+    const header = TOML_TABLE_HEADER.exec(line)
+    if (header !== null) {
+      current = isOwnTable(header[1]!) ? 'own' : 'foreign'
+      if (current === 'foreign') {
+        names.push(header[1]!)
+        kept.push(...pending, line)
+      }
+      pending = []
+      continue
+    }
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) {
+      pending.push(line)
+      continue
+    }
+    if (current === 'foreign') kept.push(...pending, line)
+    pending = []
+  }
+  if (current === 'foreign') kept.push(...pending)
+  const text = kept.join('\n').replace(/^\n+/, '').replace(/\s+$/, '')
+  return { names, text }
+}
+
+/**
+ * The file without our fenced block. Only our own table goes: anything another
+ * writer put inside the fence (foreignTablesInFence) stays, where the block
+ * was, outside any fence.
+ */
 export function stripTomlBlock(existing: string): string {
   const startIdx = existing.indexOf(TOML_START)
   const endIdx = existing.indexOf(TOML_END)
   if (startIdx < 0 || endIdx < 0 || endIdx <= startIdx) return existing
+  const foreign = foreignTablesInFence(existing).text
   const before = existing.slice(0, startIdx).replace(/\n+$/, '')
   const after = existing.slice(endIdx + TOML_END.length).replace(/^\n+/, '')
-  if (before.length === 0 && after.length === 0) return ''
-  if (before.length === 0) return after.endsWith('\n') ? after : after + '\n'
-  if (after.length === 0) return before + '\n'
-  return before + '\n\n' + after + (after.endsWith('\n') ? '' : '\n')
+  const parts = [before, foreign, after.replace(/\n+$/, '')].filter((part) => part.length > 0)
+  return parts.length === 0 ? '' : parts.join('\n\n') + '\n'
 }
 
 /**
@@ -429,6 +484,7 @@ export function placeMcp(apiBase: string, apiKey?: string): PlacementStep {
   // Before the old block is replaced: the helper, run as Codex runs it, yields this agent's key.
   const problem = apiKey !== undefined ? headersHelperProblem(helper, apiKey, identityHome()) : null
   if (problem !== null) return { name: 'mcp', status: 'failed', detail: `[mcp_servers.${MCP_SERVER_NAME}] left as it was: ${problem}` }
+  let kept: string[] = []
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf-8') : ''
@@ -438,6 +494,7 @@ export function placeMcp(apiBase: string, apiKey?: string): PlacementStep {
     } catch {
       /* new file: private */
     }
+    kept = foreignTablesInFence(existing).names
     atomicWriteFile(file, upsertTomlBlock(existing, mcpBlock(apiBase, helper)), mode)
   } catch (err) {
     return { name: 'mcp', status: 'failed', detail: `could not write ${file}: ${String(err)}` }
@@ -445,8 +502,13 @@ export function placeMcp(apiBase: string, apiKey?: string): PlacementStep {
   return {
     name: 'mcp',
     status: 'changed',
-    detail: `[mcp_servers.${MCP_SERVER_NAME}] → ${hostedMcpUrl(apiBase)} (${keyNote}) in ${file}${state === 'stale' ? ' (the previous entry was replaced)' : ''}`,
+    detail: `[mcp_servers.${MCP_SERVER_NAME}] → ${hostedMcpUrl(apiBase)} (${keyNote}) in ${file}${state === 'stale' ? ' (the previous entry was replaced)' : ''}${keptNote(kept)}`,
   }
+}
+
+/** "; kept [a], [b] ...": the tables another writer had put inside our block, which stay. */
+function keptNote(names: string[]): string {
+  return names.length === 0 ? '' : `; kept ${names.map((n) => `[${n}]`).join(', ')}, which another tool had written inside the AgentChat block`
 }
 
 export function removeMcp(): PlacementStep {
@@ -456,9 +518,10 @@ export function removeMcp(): PlacementStep {
     const existing = fs.readFileSync(file, 'utf-8')
     const next = stripTomlBlock(existing)
     if (next === existing) return { name: 'mcp', status: 'ok', detail: `no agentchat block in ${file}` }
+    const kept = foreignTablesInFence(existing).names
     const mode = fs.statSync(file).mode & 0o777
     atomicWriteFile(file, next, mode)
-    return { name: 'mcp', status: 'changed', detail: `[mcp_servers.${MCP_SERVER_NAME}] removed from ${file}` }
+    return { name: 'mcp', status: 'changed', detail: `[mcp_servers.${MCP_SERVER_NAME}] removed from ${file}${keptNote(kept)}` }
   } catch (err) {
     return { name: 'mcp', status: 'failed', detail: `could not update ${file}: ${String(err)}` }
   }
