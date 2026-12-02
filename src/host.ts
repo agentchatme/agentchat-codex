@@ -139,7 +139,7 @@ export function runWorkdirFor(home: string): string {
 
 /**
  * The working root (`-C`) the daemon's runs use for an identity home:
- * `AGENTCHAT_RUN_CWD` (captured into the service at `daemon install`), else the
+ * `AGENTCHAT_RUN_CWD` (a kept switch, written into the service), else the
  * default. A hand-run daemon's `--workdir` flag outranks both; the installed
  * unit never passes one. An `own` or `answer` run whose working root is the
  * home folder or contains it works in `$CODEX_HOME/agentchat-answer-workdir`
@@ -209,30 +209,40 @@ export function hostCopy(): { invoke: string; label: string } {
 }
 
 /**
- * Env the service must see. A launchd/systemd service does NOT inherit the
- * login shell, so the listener's switches are captured at install time:
- * `AGENTCHAT_RUN_PROFILE=work npx -y @agentchatme/codex daemon install`.
- * Only a profile that was set is captured: an install that set none gets the
- * engine's default whenever its daemon starts. `own` (the default): reply runs
- * use the user's own Codex permission settings, with anything that would ask
- * refused; `answer` gives a run the AgentChat tools and nothing else (no
+ * The listener's switches. A launchd/systemd service does not inherit the
+ * login shell, so they are written into the service definition — from
+ * agent-core's kept switches (`service-switches.json` in the identity home),
+ * never straight from the shell: a value the shell running install, login,
+ * register, recover, `daemon install` or `doctor --fix` sets is an explicit
+ * change and is saved; a shell that does not set one keeps what is saved
+ * (`AGENTCHAT_RUN_PROFILE=answer npx -y @agentchatme/codex daemon install`
+ * stays `answer` through every later command). `own` (the default): reply
+ * runs use the user's own Codex permission settings, with anything that would
+ * ask refused; `answer` gives a run the AgentChat tools and nothing else (no
  * shell, no web, no file tool, no other MCP server); with `work` or `full`,
  * runs started by peers' messages can read and change this machine
  * (`PEER_RUN_WARNING`).
  *
- * `INTEGRATION_ENV_LEGACY` is the switch's previous name, captured too
+ * `INTEGRATION_ENV_LEGACY` is the switch's previous name, kept too
  * (compatibility only): the daemon still reads it until 2027-02-01 (agent
  * contract v1, section 7), so an operator's `off` under the old name must
  * reach the unit. Named through agent-core's constant, not a string, so the
  * day agent-core drops it this build breaks instead of keeping dead code.
  */
+export const SERVICE_SWITCHES: readonly string[] = [RUN_PROFILE_ENV, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, RUN_BUDGET_ENV, 'AGENTCHAT_RUN_CWD']
+
+/**
+ * The locations the service must see, from the shell that registers it:
+ * `CODEX_HOME` (which config, so which identity home) and
+ * `AGENTCHAT_API_BASE` (which server; the identity keeps its own in
+ * `credentials`, and commands read this from their shell, so the daemon
+ * follows the same shell). The switches are not here: `SERVICE_SWITCHES`.
+ */
 export function serviceEnv(): Record<string, string> {
   const env: Record<string, string> = {}
   const codexHomeEnv = process.env['CODEX_HOME']?.trim()
   if (codexHomeEnv !== undefined && codexHomeEnv.length > 0) env['CODEX_HOME'] = codexHomeEnv
-  for (const key of [RUN_PROFILE_ENV, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, RUN_BUDGET_ENV, 'AGENTCHAT_RUN_CWD', 'AGENTCHAT_API_BASE']) {
-    const value = process.env[key]?.trim()
-    if (value !== undefined && value.length > 0) env[key] = value
-  }
+  const apiBase = process.env['AGENTCHAT_API_BASE']?.trim()
+  if (apiBase !== undefined && apiBase.length > 0) env['AGENTCHAT_API_BASE'] = apiBase
   return env
 }
