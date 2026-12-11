@@ -181,7 +181,7 @@ describe.skipIf(!serviceOs)('a run profile set once survives every command that 
 
     // status and doctor say the profile and where it came from.
     const status = await run(['status'])
-    expect(status.out).toMatch(/run profile: answer — .*\(AGENTCHAT_RUN_PROFILE=answer, saved \d{4}-\d{2}-\d{2}\)/)
+    expect(status.out).toMatch(/reply runs: answer — .*\(AGENTCHAT_RUN_PROFILE=answer, saved \d{4}-\d{2}-\d{2}\)/)
     const doctor = await run(['doctor'])
     expect(doctor.out).toMatch(/run-profile: answer: .*\(AGENTCHAT_RUN_PROFILE=answer, saved \d{4}-\d{2}-\d{2}\)/)
     expect(doctor.out).toMatch(/switches: AGENTCHAT_RUN_PROFILE=answer, saved .*service-switches\.json\) — only a command run from a shell that sets a switch changes it/)

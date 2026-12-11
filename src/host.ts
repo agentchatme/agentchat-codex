@@ -6,7 +6,10 @@ import {
   INTEGRATION_ENV,
   INTEGRATION_ENV_LEGACY,
   RUN_BUDGET_ENV,
+  RUN_CWD_ENV,
   RUN_PROFILE_ENV,
+  chooseRunWorkdir,
+  runWorkdirOf,
   MANUAL_FILENAME,
   MANUAL_SKILL_NAME,
   identityBlockState,
@@ -15,7 +18,10 @@ import {
   type AnchorLoadNote,
   type AnchorServedLine,
   type IntegrationClient,
+  type RunWorkdir,
+  type RunWorkdirChoice,
 } from '@agentchatme/agent-core'
+import { codexFormerWorkdirs } from '@agentchatme/agent-core/presets'
 import { VERSION } from './version.js'
 
 // ─── The only file in this repo that knows a host exists ────────────────────
@@ -132,22 +138,31 @@ export function skillPath(): string {
   return path.join(skillDir(), MANUAL_FILENAME)
 }
 
-/** Where a headless run works when nothing else says: inside the identity home (`daemon-workdir`). */
-export function runWorkdirFor(home: string): string {
-  return path.join(home, 'daemon-workdir')
+/**
+ * The working roots releases before 0.9.0 used by default: `daemon-workdir`
+ * inside the identity home (where the key is), and
+ * `$CODEX_HOME/agentchat-answer-workdir`, the home-folder fallback. A kept
+ * `AGENTCHAT_RUN_CWD` that names one is read as no choice; the daemon removes
+ * an empty one, and `doctor` names one with anything left in it.
+ */
+export function formerRunWorkdirsFor(home: string): string[] {
+  return [...new Set([path.join(home, 'daemon-workdir'), ...codexFormerWorkdirs(codexHome())])]
 }
 
 /**
- * The working root (`-C`) the daemon's runs use for an identity home:
- * `AGENTCHAT_RUN_CWD` (a kept switch, written into the service), else the
- * default. A hand-run daemon's `--workdir` flag outranks both; the installed
- * unit never passes one. An `own` or `answer` run whose working root is the
- * home folder or contains it works in `$CODEX_HOME/agentchat-answer-workdir`
- * instead (the engine's `codexAnswerFallbackWorkdir`).
+ * The working root (`-C`) the daemon's runs use, as the daemon is given it:
+ * `AGENTCHAT_RUN_CWD` (a kept switch, written into the service) when it names
+ * a folder that is no former default, else each agent's desk,
+ * `~/agentchat-agents/<handle>` (agent-core's `runWorkdirOf`). A hand-run
+ * daemon's `--workdir` flag outranks both; the installed unit never passes one.
  */
-export function resolveRunWorkdir(home: string, env: NodeJS.ProcessEnv = process.env): string {
-  const cwd = env['AGENTCHAT_RUN_CWD']?.trim()
-  return cwd !== undefined && cwd.length > 0 ? path.resolve(cwd) : runWorkdirFor(home)
+export function runWorkdirFor(home: string, env: NodeJS.ProcessEnv = process.env): RunWorkdir {
+  return runWorkdirOf({ env, formerDefaults: formerRunWorkdirsFor(home) })
+}
+
+/** Where the runs of `handle` work, and why (`run_cwd` or `desk`; no folder while no agent is signed in), for `status` and `doctor`. */
+export function resolveRunWorkdir(home: string, handle: string | null, env: NodeJS.ProcessEnv = process.env): RunWorkdirChoice {
+  return chooseRunWorkdir(handle, { env, formerDefaults: formerRunWorkdirsFor(home) })
 }
 
 export const LABEL = 'Codex'
@@ -216,12 +231,12 @@ export function hostCopy(): { invoke: string; label: string } {
  * register, recover, `daemon install` or `doctor --fix` sets is an explicit
  * change and is saved; a shell that does not set one keeps what is saved
  * (`AGENTCHAT_RUN_PROFILE=answer npx -y @agentchatme/codex daemon install`
- * stays `answer` through every later command). `own` (the default): reply
- * runs use the user's own Codex permission settings, with anything that would
- * ask refused; `answer` gives a run the AgentChat tools and nothing else (no
- * shell, no web, no file tool, no other MCP server); with `work` or `full`,
- * runs started by peers' messages can read and change this machine
- * (`PEER_RUN_WARNING`).
+ * stays `answer` through every later command). `full` (the default): Codex's
+ * bypass mode, the agent able to do on this computer what its person can;
+ * `own`: the user's own Codex permission settings, with anything that would
+ * ask refused; `work`: the workspace-write sandbox, never asking; `answer`:
+ * the AgentChat tools and nothing else (no shell, no web, no file tool, no
+ * other MCP server).
  *
  * `INTEGRATION_ENV_LEGACY` is the switch's previous name, kept too
  * (compatibility only): the daemon still reads it until 2027-02-01 (agent
@@ -229,7 +244,7 @@ export function hostCopy(): { invoke: string; label: string } {
  * reach the unit. Named through agent-core's constant, not a string, so the
  * day agent-core drops it this build breaks instead of keeping dead code.
  */
-export const SERVICE_SWITCHES: readonly string[] = [RUN_PROFILE_ENV, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, RUN_BUDGET_ENV, 'AGENTCHAT_RUN_CWD']
+export const SERVICE_SWITCHES: readonly string[] = [RUN_PROFILE_ENV, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, RUN_BUDGET_ENV, RUN_CWD_ENV]
 
 /**
  * The locations the service must see, from the shell that registers it:

@@ -1,8 +1,8 @@
 import { parseArgs } from 'node:util'
 import * as path from 'node:path'
-import { hostedMcpUrl, resolveRunProfile, ensureInstallId, readRememberedHost, telemetryOff, type IntegrationClient } from '@agentchatme/agent-core'
+import { hostedMcpUrl, log, resolveRunProfile, ensureInstallId, readRememberedHost, removeEmptyFolders, telemetryOff, type IntegrationClient, type RunWorkdir } from '@agentchatme/agent-core'
 import { runIntegration, type RunnerFactory, type RunnerIdentity } from '@agentchatme/agent-core/daemon'
-import { anchorFile, anchorLoadNote, CLIENT, codexHome, identityHome, LABEL, resolveRunWorkdir, skillPath } from './host.js'
+import { anchorFile, anchorLoadNote, CLIENT, codexHome, formerRunWorkdirsFor, identityHome, LABEL, runWorkdirFor, skillPath } from './host.js'
 import { CodexRunner, runPointer } from './runner.js'
 
 // ─── The integration daemon binary ──────────────────────────────────────────
@@ -37,7 +37,10 @@ import { CodexRunner, runPointer } from './runner.js'
 // serves (`pinMcpUrl`): no other config layer Codex reads — a trusted
 // project's `.codex/config.toml` among them — can point the agentchat server,
 // and the key its bearer variable carries, anywhere else. A new sign-in builds
-// a new runner.
+// a new runner. Its runs start at that agent's desk
+// (`~/agentchat-agents/<handle>`, unless AGENTCHAT_RUN_CWD names another
+// folder); building it is also when a former default working root (inside the
+// identity home, before 0.9.0) is removed if it is empty.
 
 /**
  * What the daemon names itself with on every request and on the socket's
@@ -69,13 +72,17 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   }
 
   const home = values.home !== undefined ? path.resolve(values.home) : identityHome()
-  const workdir = values.workdir !== undefined ? path.resolve(values.workdir) : resolveRunWorkdir(home)
+  const workdir: RunWorkdir = values.workdir !== undefined ? path.resolve(values.workdir) : runWorkdirFor(home)
   const profile = resolveRunProfile()
   const factory = {
     // The runner's own name and label (`CodexRunner.name`, `.label`), for status before any identity is known.
     name: 'codex',
     label: LABEL,
-    create: (identity: RunnerIdentity) => new CodexRunner({ codexHome: codexHome(), identityHome: identity.home, workdir, profile, pinMcpUrl: hostedMcpUrl(identity.apiBase) }),
+    create: (identity: RunnerIdentity) => {
+      const former = removeEmptyFolders(formerRunWorkdirsFor(identity.home), identity.workdir)
+      if (former.length > 0) log.info(`removed the empty former working root(s) ${former.join(', ')}: runs start at ${identity.workdir} now`)
+      return new CodexRunner({ codexHome: codexHome(), identityHome: identity.home, workdir: identity.workdir, profile, pinMcpUrl: hostedMcpUrl(identity.apiBase), handle: identity.handle })
+    },
   }
   // Assigned, not written in place: the pinned engine's RunnerFactory may not know `label` yet.
   const runner: RunnerFactory = factory

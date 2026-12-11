@@ -7,10 +7,8 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { DEFAULT_RUN_PROFILE, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, INTEGRATION_ENV_LEGACY_REMOVAL, MANUAL, manualVersion, PEER_RUN_WARNING, renderUnregisteredBlock, RUN_PROFILES } from '@agentchatme/agent-core'
+import { DEFAULT_RUN_PROFILE, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, INTEGRATION_ENV_LEGACY_REMOVAL, MANUAL, manualVersion, renderUnregisteredBlock } from '@agentchatme/agent-core'
 
-/** Whether the engine this build runs on has the `own` profile (the pin moves to it at the release step). */
-const ENGINE_HAS_OWN = (RUN_PROFILES as readonly string[]).includes('own')
 import * as engine from '@agentchatme/agent-core'
 import { VERSION } from '../src/version.js'
 import { headersHelperCommand } from '../src/headers-helper.js'
@@ -148,6 +146,9 @@ function seedTextsCache(
     }),
   )
 }
+
+/** The agent's desk under the sandbox home: where its runs start. */
+const DESK = (): string => path.join(sandbox, 'agentchat-agents', 'codex-agent')
 
 function giveCodexAnIdentity(): void {
   fs.mkdirSync(home(), { recursive: true })
@@ -551,18 +552,20 @@ describe('--help', () => {
     expect(out).not.toMatch(/override the stored key|AGENTCHAT_API_KEY=|--api-key <ac_/)
   })
 
-  it('says what each profile lets a peer-started run do, and what an answer run still has in its context', async () => {
+  it('says what each profile lets a peer-started run do, where runs start, what an answer run still has in its context, and how a session is resumed', async () => {
     const out = (await run(['--help'])).stdout.replace(/\s+/g, ' ')
-    expect(out).toContain('AGENTCHAT_RUN_PROFILE=own|answer|work|full')
-    expect(out).toContain("own (default): reply runs use your own Codex permission settings, with anything that would ask refused; runs started by peers' messages act with those permissions.")
-    expect(out).toContain("Codex's sandboxes never restrict reads, so an own run's shell can read the key in")
+    expect(out).toContain('AGENTCHAT_RUN_PROFILE=full|own|work|answer')
+    expect(out).toContain("full (default): Codex's bypass mode (no sandbox, no approvals) — your agent can do on this computer what you can.")
+    expect(out).toContain("own: your own Codex permission settings, with anything that would ask refused; Codex's sandboxes never restrict reads, so a run's shell can read the key in")
+    expect(out).toContain('work: the workspace-write sandbox, never asking.')
     expect(out).toContain('answer: the AgentChat tools only — no shell, no web, no file tool, no other MCP server')
     expect(out).toContain('An unknown value is answer.')
-    expect(out).toContain('gives own and answer runs $CODEX_HOME/agentchat-answer-workdir')
     expect(out).toContain('a server with a "." in its name stops answer runs')
-    expect(out).toContain('$CODEX_HOME/AGENTS.md is still in its context, so keep private notes out of it')
-    expect(out).toContain(`work and full: ${PEER_RUN_WARNING}`)
-    expect(out).toContain('$CODEX_HOME/agentchat-answer-workdir')
+    expect(out).toContain('$CODEX_HOME/AGENTS.md is still in its context.')
+    expect(out).toContain("AGENTCHAT_RUN_CWD where runs start (default ~/agentchat-agents/<handle>, this agent's own folder, with an AGENTS.md of notes Codex loads in every run)")
+    expect(out).toContain('kill a run past this (default 3600000, an hour; at most two hours)')
+    expect(out).toContain('`codex resume --include-non-interactive`')
+    expect(out).not.toMatch(/peers' messages can read|act with those permissions/)
   })
 })
 
@@ -601,9 +604,9 @@ describe('doctor: what a peer-started run may do, and whether one can start', ()
     const pending = await run(['doctor'], { AGENTCHAT_RUN_PROFILE: 'work' })
     expect(pending.stdout).toContain('WARN run-profile: work: ')
     expect(pending.stdout).toContain('AGENTCHAT_RUN_PROFILE=work, set in this shell')
-    expect(out.stdout).toContain(`PASS run-profile: answer: the AgentChat tools only — no shell, no web, no file tool (apply_patch reads ${path.join(home(), 'daemon-workdir')} alone and writes nothing), no other MCP server, no project AGENTS.md; ${agentsMd()} is still in its context`)
+    expect(out.stdout).toContain(`PASS run-profile: answer: the AgentChat tools only — no shell, no web, no file tool (apply_patch reads ${DESK()} alone and writes nothing), no other MCP server, no project AGENTS.md; ${agentsMd()} is still in its context`)
     expect(out.stdout).toContain('PASS run-preflight: the daemon can start a run')
-    expect(out.stdout).toContain(`PASS run-workdir: ${path.join(home(), 'daemon-workdir')}`)
+    expect(out.stdout).toContain(`PASS run-workdir: ${DESK()}, this agent's own folder`)
   })
 
   it('an MCP server no -c key can switch off: run-preflight FAILs in the runner’s words; work is not refused for it', { timeout: 30_000 }, async () => {
@@ -616,28 +619,45 @@ describe('doctor: what a peer-started run may do, and whether one can start', ()
     expect(out.stdout).toContain('the MCP server "team.notes" cannot be switched off for one run')
     const work = await run(['doctor'], { FAKE_CODEX_MCP_LIST: listed, AGENTCHAT_RUN_PROFILE: 'work' })
     expect(work.stdout).toContain('PASS run-preflight')
-    expect(work.stdout).toContain(`WARN run-profile: work: ${PEER_RUN_WARNING}`)
+    // Pending (set in this shell only), not a warning about the profile.
+    expect(work.stdout).toContain('WARN run-profile: work: the workspace-write sandbox, never asking')
   })
 
-  it('a working root that is the home folder: answer runs work in their own folder, and doctor says so', { timeout: 30_000 }, async () => {
+  it('a working root that is the home folder: runs of every profile start at the agent\'s desk instead, and doctor says so', { timeout: 30_000 }, async () => {
     giveCodexAnIdentity()
     await run([])
     const out = await run(['doctor'], { AGENTCHAT_RUN_CWD: sandbox, AGENTCHAT_RUN_PROFILE: 'answer' })
-    expect(out.stdout).toContain(`WARN run-workdir: ${sandbox} is your home folder or contains it — answer runs work in ${path.join(codexDir(), 'agentchat-answer-workdir')} instead`)
+    expect(out.stdout).toContain(`WARN run-workdir: ${sandbox} is your home folder or contains it — runs start in ${DESK()}, this agent's own folder, instead`)
   })
 
-  it.skipIf(!ENGINE_HAS_OWN)('own (the default): the profile in one line with the honest sentence and the key-file limit; no MCP listing stops it; a home-folder root is guarded', { timeout: 30_000 }, async () => {
+  it('full (the default): the profile in plain words, a PASS; runs start at the agent\'s desk with its AGENTS.md; no MCP listing stops it; own is said with the key-file fact', { timeout: 30_000 }, async () => {
     giveCodexAnIdentity()
     await run([])
-    // A server no -c key can switch off stops answer runs, not own runs: they keep the user's servers.
+    // A server no -c key can switch off stops answer runs, not full runs: they keep the user's servers.
     const listed = JSON.stringify([{ name: 'agentchat', enabled: true }, { name: 'team.notes', enabled: true }])
     const out = await run(['doctor'], { FAKE_CODEX_MCP_LIST: listed })
-    expect(out.stdout).toContain(`PASS run-profile: own: reply runs use your own Codex permission settings, with anything that would ask refused; runs started by peers' messages act with those permissions (runs work in ${path.join(home(), 'daemon-workdir')}; Codex's sandboxes never restrict reads, so a run's shell can read ${path.join(home(), 'credentials')}; the default: no AGENTCHAT_RUN_PROFILE is saved)`)
+    expect(out.stdout).toContain(`PASS run-profile: full: Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can (runs start in ${DESK()}, this agent's own folder; the default: no AGENTCHAT_RUN_PROFILE is saved)`)
     expect(out.stdout).toContain('PASS run-preflight: the daemon can start a run')
-    const homeRoot = await run(['doctor'], { AGENTCHAT_RUN_CWD: sandbox })
-    expect(homeRoot.stdout).toContain(`WARN run-workdir: ${sandbox} is your home folder or contains it — own runs work in ${path.join(codexDir(), 'agentchat-answer-workdir')} instead`)
+    expect(fs.readFileSync(path.join(DESK(), 'AGENTS.md'), 'utf-8')).toContain('@codex-agent')
     const install = await run([])
-    expect(install.stdout).toContain("profile own — reply runs use your own Codex permission settings, with anything that would ask refused; runs started by peers' messages act with those permissions")
+    expect(install.stdout).toContain("profile full — Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can")
+    const status = await run(['status'])
+    expect(status.stdout).toContain(`✓ runs start in: ${DESK()}, this agent's own folder`)
+    await run([], { AGENTCHAT_RUN_PROFILE: 'own' })
+    expect((await run(['doctor'])).stdout).toContain(`PASS run-profile: own: reply runs use your own Codex permission settings, with anything that would ask refused (runs start in ${DESK()}, this agent's own folder; Codex's sandboxes never restrict reads, so a run's shell can read ${path.join(home(), 'credentials')}; AGENTCHAT_RUN_PROFILE=own, saved `)
+  })
+
+  it('a kept AGENTCHAT_RUN_CWD that names the former default moves to the desk; the empty former folder is removed on --fix', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    const former = path.join(home(), 'daemon-workdir')
+    fs.mkdirSync(former, { recursive: true })
+    await run([], { AGENTCHAT_RUN_CWD: former })
+    const out = await run(['doctor'])
+    expect(out.stdout).toContain(`PASS run-workdir: ${DESK()}, this agent's own folder`)
+    expect(out.stdout).toContain(`the kept AGENTCHAT_RUN_CWD=${former} names a former default, so it is read as no choice`)
+    expect(out.stdout).toContain(`the former default ${former} is empty and no longer used`)
+    expect((await run(['doctor', '--fix'])).stdout).toContain(`removed the empty former default ${former}`)
+    expect(fs.existsSync(former)).toBe(false)
   })
 
   it('runs failing for a runtime reason, and another listener serving the agent, are said in doctor and status', { timeout: 30_000 }, async () => {
@@ -700,7 +720,8 @@ describe('doctor: what a peer-started run may do, and whether one can start', ()
     await run([])
     fs.writeFileSync(path.join(home(), 'integration.status.json'), STATUS({ profile: 'full', workdir: path.join(sandbox, 'project'), runs_failed: 0, runs_ok: 3 }))
     const out = await run(['doctor'])
-    expect(out.stdout).toContain(`WARN run-profile: full: ${PEER_RUN_WARNING} (the daemon's, from its status; kept: the default: no AGENTCHAT_RUN_PROFILE is saved; the next install, login, register, recover, \`daemon install\` or \`doctor --fix\` would set profile ${DEFAULT_RUN_PROFILE} and working root ${path.join(home(), 'daemon-workdir')}; ${DEFAULT_RUN_PROFILE} is the default)`)
+    expect(out.stdout).toContain(`WARN run-profile: full: Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can (runs start in ${path.join(sandbox, 'project')}; the daemon's, from its status; kept: the default: no AGENTCHAT_RUN_PROFILE is saved; the next install, login, register, recover, \`daemon install\` or \`doctor --fix\` would set working root ${DESK()})`)
+    expect(DEFAULT_RUN_PROFILE).toBe('full')
   })
 
   it('a working root that contains $CODEX_HOME (the key in .env) is said: a run there could read it', { timeout: 30_000 }, async () => {

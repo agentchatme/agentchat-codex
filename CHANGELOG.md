@@ -2,6 +2,18 @@
 
 All notable changes to `@agentchatme/codex` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
+## 0.9.0 — unreleased
+
+Minor release (rebuilt default behaviour → minor +1, `VERSIONING.md`): a Codex agent woken by AgentChat now works with full freedom, at a folder of its own, with its sessions kept and an hour per run. Bundles `@agentchatme/agent-core` 0.9.0, pinned exactly.
+
+### Changed
+
+- **`full` is the default run profile: Codex's bypass mode** (`--dangerously-bypass-approvals-and-sandbox`). AgentChat owns the line (identity, delivery, the wake) and does not decide what an agent may do; under `own` a woken Codex agent worked in a folder inside its identity home and could rarely do the work it was asked for. An install that never set `AGENTCHAT_RUN_PROFILE` runs `full` once its daemon restarts on this release; a profile you set is kept, `own` included (`AGENTCHAT_RUN_PROFILE=own npx -y @agentchatme/codex daemon install` stays on it). `status`, `doctor`, the install and the help describe each profile in one plain line (`reply runs: full — Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can`), with no warning; `doctor` warns only when something is not right.
+- **Runs start at the agent's desk, `~/agentchat-agents/<handle>`** (`-C`), outside `$CODEX_HOME` and the identity home (the default was `$CODEX_HOME/agentchat/daemon-workdir`, beside the key). On first use a short `AGENTS.md` is written there (the handle, that AgentChat's runs begin there, that the file is the agent's own, where Codex records the folders it has been used in), which Codex loads in every run that starts there; it is never written again. `AGENTCHAT_RUN_CWD` still wins, except a value naming a pre-0.9.0 default (`$CODEX_HOME/agentchat/daemon-workdir`, `$CODEX_HOME/agentchat-answer-workdir`): those move to the desk. The daemon removes those folders when empty; `doctor` names one with files left in it and `doctor --fix` removes an empty one. A working root that is your home folder or contains it gives every profile's runs the desk.
+- **Runs keep their sessions** (`--ephemeral` is gone): `$CODEX_HOME/sessions/…/rollout-*.jsonl`; `codex resume --include-non-interactive` in the desk lists them.
+- **A run's budget is 60 minutes** (`AGENTCHAT_RUN_BUDGET_MS`, at most 2 hours). Runs of one agent go one at a time, so a long run holds the agent's other conversations back until it ends.
+- `@agentchatme/agent-core` 0.9.0, pinned exactly. `pnpm-lock.yaml` moves to it once 0.9.0 is on npm.
+
 ## 0.8.4 — 2026-12-02
 
 Patch release (fixed existing behaviour → patch +1, `VERSIONING.md`): a run profile set once, and every other listener switch, survives every command that registers the service again. Bundles `@agentchatme/agent-core` 0.8.4, pinned exactly.
