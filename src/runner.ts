@@ -1,5 +1,5 @@
-import { agentDesk, FULL_PROFILE_LINE, manualPointer, type AgentDesk, type ManualPointer, type RunProfile, type RunPreflight, type RunPreflightOptions } from '@agentchatme/agent-core'
-import { CodexRunner as PresetCodexRunner, type CodexRunnerOptions } from '@agentchatme/agent-core/presets'
+import { agentDesk, manualPointer, type AgentDesk, type ManualPointer, type RunProfile, type RunPreflight, type RunPreflightOptions } from '@agentchatme/agent-core'
+import { CodexRunner as PresetCodexRunner, describeCodexProfile, type CodexRunnerOptions } from '@agentchatme/agent-core/presets'
 import { API_KEY_ENV, MCP_SERVER_NAME } from './host.js'
 import { headersHelperCommand, headersHelperPathFor, writeHeadersHelper } from './headers-helper.js'
 
@@ -72,7 +72,8 @@ export class CodexRunner extends PresetCodexRunner {
   constructor(options: IntegrationRunnerOptions) {
     const { identityHome, handle, ...rest } = options
     const desk = rest.desk ?? deskOf(handle)
-    super({ ...rest, ...(desk !== undefined ? { desk } : {}), apiKey: () => null, keyEnv: API_KEY_ENV })
+    // This integration places the session-start note: the desk's notes say so (`sessionNote`).
+    super({ ...rest, ...(desk !== undefined ? { desk } : {}), sessionNote: true, apiKey: () => null, keyEnv: API_KEY_ENV })
     this.identityHome = identityHome
     this.helper = headersHelperCommand(headersHelperPathFor(identityHome))
   }
@@ -124,20 +125,13 @@ export const OWN_PROFILE_LINE = 'reply runs use your own Codex permission settin
 
 /**
  * What a run of `profile` may do, in Codex's terms and plain words, for
- * install, `daemon install`, `status`, `doctor` and the help. A value that is
- * not a profile is described as `answer`, which is what the engine makes of it.
+ * install, `daemon install`, `status`, `doctor` and the help: the engine's
+ * `describeCodexProfile`, the same words the daemon's runner writes into its
+ * status (`profile:`). A value that is not a profile is described as
+ * `answer`, which is what the engine makes of it.
  */
 export function profileSummary(profile: string): string {
-  switch (profile) {
-    case 'full':
-      return `Codex's bypass mode (no sandbox, no approvals): ${FULL_PROFILE_LINE}`
-    case 'own':
-      return OWN_PROFILE_LINE
-    case 'work':
-      return 'the workspace-write sandbox, never asking'
-    default:
-      return 'the AgentChat tools only — no shell, no web, no file tool, no other MCP server'
-  }
+  return describeCodexProfile(profile)
 }
 
 /** ` — <what the profile does>` after a profile name (`profileSummary`). */

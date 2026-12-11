@@ -9,6 +9,7 @@ import {
   RUN_CWD_ENV,
   RUN_PROFILE_ENV,
   chooseRunWorkdir,
+  formerDefaultRunCwd,
   runWorkdirOf,
   MANUAL_FILENAME,
   MANUAL_SKILL_NAME,
@@ -147,6 +148,17 @@ export function skillPath(): string {
  */
 export function formerRunWorkdirsFor(home: string): string[] {
   return [...new Set([path.join(home, 'daemon-workdir'), ...codexFormerWorkdirs(codexHome())])]
+}
+
+/**
+ * A kept switch value that means nothing any more: an `AGENTCHAT_RUN_CWD`
+ * naming a work folder an earlier release used by default (read as no choice).
+ * The kept switches read it as unset, and the next registration (install,
+ * `login`, `register`, `recover`, `daemon install`, `doctor --fix`) takes it
+ * out of `service-switches.json` and the service definition, and says so.
+ */
+export function droppedSwitch(name: string, value: string): boolean {
+  return name === RUN_CWD_ENV && formerDefaultRunCwd({ env: { [RUN_CWD_ENV]: value }, formerDefaults: formerRunWorkdirsFor(identityHome()) }) !== null
 }
 
 /**

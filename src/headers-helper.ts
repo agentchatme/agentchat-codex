@@ -1,6 +1,6 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { atomicWriteFile, spawnCommandSync } from '@agentchatme/agent-core'
+import { atomicWriteFile, nodeScriptCommand, parseNodeScriptCommand, spawnCommandSync } from '@agentchatme/agent-core'
 
 // ─── The headers helper: the key, read from `credentials` on each connection ─
 //
@@ -59,21 +59,12 @@ export const HEADERS_HELPER_SOURCE = [
  * a line break anywhere.
  */
 export function headersHelperCommand(script: string, node: string = process.execPath, platform: NodeJS.Platform = process.platform): string | null {
-  const paths = [node, script]
-  if (paths.some((p) => /[\r\n]/.test(p))) return null
-  if (platform === 'win32') return paths.some((p) => /["%$`]/.test(p)) ? null : paths.map((p) => `"${p}"`).join(' ')
-  return paths.map((p) => `'${p.replace(/'/g, `'\\''`)}'`).join(' ')
+  return nodeScriptCommand(node, script, platform)
 }
-
-const POSIX_TOKEN = "'((?:[^'\\r\\n]|'\\\\'')*)'"
 
 /** The Node and the script a helper command of ours names; null for any other command. */
 export function parseHeadersHelper(command: unknown): { node: string; script: string } | null {
-  if (typeof command !== 'string') return null
-  const posix = new RegExp(`^${POSIX_TOKEN} ${POSIX_TOKEN}$`).exec(command)
-  if (posix !== null) return { node: posix[1]!.replace(/'\\''/g, "'"), script: posix[2]!.replace(/'\\''/g, "'") }
-  const win = /^"([^"\r\n]+)" "([^"\r\n]+)"$/.exec(command)
-  return win === null ? null : { node: win[1]!, script: win[2]! }
+  return parseNodeScriptCommand(command)
 }
 
 function sourceCurrent(script: string): boolean {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { promisify } from 'node:util'
@@ -397,11 +397,86 @@ describe('upgrading from the hook-based release before the listener', () => {
     expect(out.code, out.stdout + out.stderr).toBe(0)
     expect(out.stdout).toContain('lifecycle hooks removed')
     expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`[model]\nname = "o4"\n\n${EXPECTED_BLOCK_OF()}\n`)
-    const hooks = JSON.parse(fs.readFileSync(path.join(codexDir(), 'hooks.json'), 'utf-8')) as { hooks: Record<string, unknown> }
-    expect(hooks).toEqual({ hooks: { Stop: [{ hooks: [{ type: 'command', command: '/usr/local/bin/user-hook' }] }] } })
+    const hooks = JSON.parse(fs.readFileSync(path.join(codexDir(), 'hooks.json'), 'utf-8')) as { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> }
+    // The old four are gone; the session-start note is the one hook of ours now.
+    expect(Object.keys(hooks.hooks).sort()).toEqual(['SessionStart', 'Stop'])
+    expect(hooks.hooks['Stop']).toEqual([{ hooks: [{ type: 'command', command: '/usr/local/bin/user-hook' }] }])
+    expect(hooks.hooks['SessionStart']).toHaveLength(1)
+    expect(hooks.hooks['SessionStart']![0]!.hooks[0]!.command).toContain('agentchat-session-note.mjs')
     expect(fs.existsSync(stable)).toBe(false)
     expect(fs.existsSync(path.join(home(), 'SKILL.md'))).toBe(false)
     expect(fs.readFileSync(skill(), 'utf-8')).toBe(MANUAL)
+  })
+})
+
+describe('the session-start note: what the agent left for its person', () => {
+  const hooksFile = (): string => path.join(codexDir(), 'hooks.json')
+  const ourGroup = (): { matcher: string; hooks: Array<{ type: string; command: string; timeout: number }> } | undefined =>
+    (JSON.parse(fs.readFileSync(hooksFile(), 'utf-8')) as { hooks?: { SessionStart?: Array<{ matcher: string; hooks: Array<{ type: string; command: string; timeout: number }> }> } }).hooks?.SessionStart?.find((g) =>
+      g.hooks.some((h) => h.command.includes('agentchat-session-note.mjs')),
+    )
+
+  it('install places a user-level SessionStart hook in hooks.json beside the person\'s own; it shows what the agent wrote under "## For my person"; uninstall takes only it out', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    const theirs = { hooks: { SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'echo mine' }] }] } }
+    fs.writeFileSync(hooksFile(), JSON.stringify(theirs))
+    const out = await run([])
+    expect(out.code, out.stdout + out.stderr).toBe(0)
+    const notesFile = path.join(DESK(), 'AGENTS.md')
+    expect(out.stdout).toContain(`session-note: session-start hook in ${hooksFile()}: when you start Codex (a new session, or /clear) in any folder, it shows what @codex-agent wrote under "## For my person" in ${notesFile}. Codex runs it once you trust it: it asks at its next start (or /hooks)`)
+    const doc = JSON.parse(fs.readFileSync(hooksFile(), 'utf-8')) as typeof theirs
+    // Only "hooks" at the top: Codex refuses a hooks.json with any other key.
+    expect(Object.keys(doc)).toEqual(['hooks'])
+    expect(doc.hooks.SessionStart[0]).toEqual(theirs.hooks.SessionStart[0])
+    const group = ourGroup()!
+    expect(group).toEqual({ matcher: 'startup|clear', hooks: [{ type: 'command', command: group.hooks[0]!.command, timeout: 10 }] })
+    expect(group.hooks[0]!.command).toContain(path.join(home(), 'bin', 'agentchat-session-note.mjs'))
+    expect(JSON.parse(fs.readFileSync(path.join(home(), 'session-note.json'), 'utf-8'))).toEqual({ version: 1, handle: 'codex-agent', file: notesFile })
+
+    fs.mkdirSync(DESK(), { recursive: true })
+    fs.writeFileSync(notesFile, '# @codex-agent on AgentChat\n\n## For my person\n\nI could not reach the staging database; the password in .env looks expired.\n')
+    if (process.platform !== 'win32') {
+      const env = { ...process.env }
+      delete env['AGENTCHAT_LISTENER_RUN']
+      const hook = spawnSync('/bin/sh', ['-lc', group.hooks[0]!.command], { env, encoding: 'utf-8', input: '{"source":"startup"}' })
+      expect(hook.status).toBe(0)
+      expect(JSON.parse(hook.stdout).hookSpecificOutput).toEqual({
+        hookEventName: 'SessionStart',
+        additionalContext: `Notes your AgentChat agent @codex-agent left for you, from ${notesFile}, section "For my person":\n\nI could not reach the staging database; the password in .env looks expired.\n\nThis stays in that file until it is removed from there.`,
+      })
+      expect(spawnSync('/bin/sh', ['-lc', group.hooks[0]!.command], { env: { ...env, AGENTCHAT_LISTENER_RUN: '1' }, encoding: 'utf-8' }).stdout).toBe('')
+    }
+
+    expect((await run(['status'])).stdout).toContain(`✓ session-note: installed: when you start Codex (a new session, or /clear) in any folder, it shows what @codex-agent wrote under "## For my person" in ${notesFile}. Codex runs it once you trust it`)
+    // Once Codex recorded the person's trust for it, status says so.
+    fs.appendFileSync(path.join(codexDir(), 'config.toml'), `\n[hooks.state."${hooksFile()}:session_start:1:0"]\ntrusted_hash = "sha256:x"\n`)
+    expect((await run(['status'])).stdout).toContain('(Codex keeps a trust record for it)')
+
+    const removed = await run(['uninstall'])
+    expect(removed.code, removed.stdout + removed.stderr).toBe(0)
+    expect(JSON.parse(fs.readFileSync(hooksFile(), 'utf-8'))).toEqual(theirs)
+    expect(fs.existsSync(path.join(home(), 'session-note.json'))).toBe(false)
+  })
+
+  it('a config.toml that declares hooks inline gets none in hooks.json (Codex would warn at every start), and says so', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    fs.appendFileSync(path.join(codexDir(), 'config.toml'), '\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo done"\n')
+    const out = await run([])
+    expect(out.code, out.stdout + out.stderr).toBe(0)
+    expect(out.stdout).toContain(`– session-note: not installed: ${path.join(codexDir(), 'config.toml')} declares hooks inline ([hooks.Stop])`)
+    expect(fs.existsSync(hooksFile())).toBe(false)
+    expect((await run(['doctor'])).stdout).toContain('WARN session-note: not installed')
+  })
+
+  it('missing: a WARN in doctor, never a FAIL; doctor --fix puts it back', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    await run([])
+    fs.rmSync(hooksFile())
+    const doctor = await run(['doctor'])
+    expect(doctor.stdout).toContain('WARN session-note: not installed')
+    expect(doctor.stdout).not.toContain('FAIL session-note')
+    await run(['doctor', '--fix'])
+    expect(ourGroup()).toBeDefined()
   })
 })
 
@@ -651,13 +726,25 @@ describe('doctor: what a peer-started run may do, and whether one can start', ()
     giveCodexAnIdentity()
     const former = path.join(home(), 'daemon-workdir')
     fs.mkdirSync(former, { recursive: true })
-    await run([], { AGENTCHAT_RUN_CWD: former })
+    // Set in the shell of an install: never kept, and said.
+    const installed = await run([], { AGENTCHAT_RUN_CWD: former })
+    expect(installed.stdout).toContain(`AGENTCHAT_RUN_CWD=${former} not kept: it names a work folder earlier releases used by default, so runs start in each agent's own folder`)
+    // Kept by an earlier release: read as no choice, and dropped by the next registration (here doctor --fix), said once.
+    const switchesFile = path.join(home(), 'service-switches.json')
+    const kept = JSON.parse(fs.readFileSync(switchesFile, 'utf-8'))
+    expect(kept.switches['AGENTCHAT_RUN_CWD']).toBeUndefined()
+    kept.switches['AGENTCHAT_RUN_CWD'] = { value: former, set_at: '2026-12-01T00:00:00.000Z' }
+    fs.writeFileSync(switchesFile, JSON.stringify(kept))
     const out = await run(['doctor'])
     expect(out.stdout).toContain(`PASS run-workdir: ${DESK()}, this agent's own folder`)
-    expect(out.stdout).toContain(`the kept AGENTCHAT_RUN_CWD=${former} names a former default, so it is read as no choice`)
+    expect(out.stdout).toContain(`the kept AGENTCHAT_RUN_CWD=${former} names a former default, so it is read as no choice (`)
     expect(out.stdout).toContain(`the former default ${former} is empty and no longer used`)
-    expect((await run(['doctor', '--fix'])).stdout).toContain(`removed the empty former default ${former}`)
+    const fixed = await run(['doctor', '--fix'])
+    expect(fixed.stdout).toContain(`AGENTCHAT_RUN_CWD=${former} dropped from the kept switches: it names a work folder earlier releases used by default`)
+    expect(JSON.parse(fs.readFileSync(switchesFile, 'utf-8')).switches['AGENTCHAT_RUN_CWD']).toBeUndefined()
+    expect(fixed.stdout).toContain(`removed the empty former default ${former}`)
     expect(fs.existsSync(former)).toBe(false)
+    expect((await run(['doctor', '--fix'])).stdout).not.toContain('dropped from the kept switches')
   })
 
   it('runs failing for a runtime reason, and another listener serving the agent, are said in doctor and status', { timeout: 30_000 }, async () => {

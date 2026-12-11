@@ -427,6 +427,10 @@ describe('full: the default, Codex’s bypass mode, at the agent’s desk', () =
     const notes = fs.readFileSync(path.join(desk, 'AGENTS.md'), 'utf-8')
     expect(notes).toContain('@probe')
     expect(notes).toContain(path.join(codexHome, 'sessions'))
+    // This integration places the session-start note, so its desks say what is shown to the person.
+    expect(notes).toContain("Anything in this file under a heading `## For my person` is shown to @probe's person when they next start Codex, in any folder.")
+    // Its runs carry the listener marker, so that note stays silent in them.
+    expect(run!.env.AGENTCHAT_LISTENER_RUN).toBe('1')
   })
 })
 
