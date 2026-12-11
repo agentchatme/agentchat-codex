@@ -435,19 +435,38 @@ describe('full: the default, Codex’s bypass mode, at the agent’s desk', () =
   })
 })
 
-describe('the line a run\'s prompt carries while the session-start note is in place', () => {
-  it('names the AGENTS.md the hook reads and Codex, only while the hook is placed in hooks.json for this agent; none for answer', () => {
+describe('the line a run gets while the session-start note is in place', () => {
+  it('goes in as the run\'s developer instructions, naming the AGENTS.md the hook reads; none for answer, none without the hook; after the served text where the person set their own developer_instructions', () => {
     const url = 'https://api.agentchat.test/mcp'
     const desk = deskOf('probe')!.dir
     const runner = (profile: RunProfile) => new CodexRunner({ codexHome, identityHome, workdir: desk, profile, pinMcpUrl: url, handle: 'probe', env: env() })
-    expect(runner('full').runNote()).toBeNull()
+    const instructions = (args: string[]): string | undefined => args.find((a) => a.startsWith('developer_instructions='))
+    expect(instructions(runner('full').args())).toBeUndefined()
     const notes = path.join(desk, 'AGENTS.md')
     engine.writeSessionNotePointer(identityHome, { handle: 'probe', file: notes })
     engine.placeSessionNoteHook(path.join(codexHome, 'hooks.json'), identityHome, engine.sessionNoteCommand(process.execPath, engine.sessionNoteScriptPath(identityHome))!)
     const LINE = `Your final output in this run is shown to no one. What you write under \`## For my person\` in ${notes} is shown to your person when they next start Codex.`
-    for (const profile of ['full', 'own', 'work'] as const) expect(runner(profile).runNote()).toBe(LINE)
-    expect(runner('answer').runNote()).toBeNull()
+    for (const profile of ['full', 'own', 'work'] as const) {
+      const args = runner(profile).args()
+      expect(instructions(args)).toBe(`developer_instructions=${JSON.stringify(`${LINE}\n`)}`)
+      // The helper pin and the prompt positional stay where they were.
+      expect(args).toContain(HELPER_PIN()[1]!)
+      expect(args.at(-1)).toBe('-')
+      expect(runner(profile).runNote()).toBeNull()
+    }
+    expect(instructions(runner('answer').args())).toBeUndefined()
+    // The person's own developer_instructions: never overridden; the line goes after the served text (the engine's join).
+    const config = path.join(codexHome, 'config.toml')
+    const before = fs.existsSync(config) ? fs.readFileSync(config, 'utf-8') : ''
+    fs.writeFileSync(config, `developer_instructions = "my own"\n${before}`)
+    expect(instructions(runner('full').args())).toBeUndefined()
+    expect(runner('full').runNote()).toBe(LINE)
+    fs.writeFileSync(config, `${before}\n[profiles.deep]\ndeveloper_instructions = "my own"\n`)
+    expect(instructions(runner('full').args())).toBeUndefined()
+    expect(runner('full').runNote()).toBe(LINE)
+    fs.writeFileSync(config, before)
     engine.removeSessionNoteHook(path.join(codexHome, 'hooks.json'))
+    expect(instructions(runner('full').args())).toBeUndefined()
     expect(runner('full').runNote()).toBeNull()
   })
 })
