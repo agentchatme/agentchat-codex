@@ -384,11 +384,22 @@ function isOwnTable(raw: string): boolean {
  * `[mcp_servers.node_repl]`, Nov 28).
  */
 export function foreignTablesInFence(existing: string): { names: string[]; text: string } {
+  const split = splitFence(existing)
+  return split === null ? { names: [], text: '' } : { names: split.names, text: split.foreign }
+}
+
+/**
+ * Our fence's lines, split: ours (our table and its comments) and another
+ * writer's tables (`foreignTablesInFence`), each with the comment and blank
+ * lines directly above its header. Null without a fence.
+ */
+function splitFence(existing: string): { names: string[]; foreign: string; own: string } | null {
   const fence = fenceRange(existing)
-  if (fence === null) return { names: [], text: '' }
+  if (fence === null) return null
   const inner = existing.slice(fence.start + TOML_START.length, fence.end).split(/\r?\n/)
   const names: string[] = []
   const kept: string[] = []
+  const own: string[] = []
   let current: 'own' | 'foreign' = 'own' // the lines before any header are our comments
   let pending: string[] = [] // comment and blank lines not yet followed by a key or a header
   for (const line of inner) {
@@ -399,7 +410,7 @@ export function foreignTablesInFence(existing: string): { names: string[]; text:
         const name = tableName(header[1]!)
         if (!names.includes(name)) names.push(name)
         kept.push(...pending, line)
-      }
+      } else own.push(...pending, line)
       pending = []
       continue
     }
@@ -409,11 +420,26 @@ export function foreignTablesInFence(existing: string): { names: string[]; text:
       continue
     }
     if (current === 'foreign') kept.push(...pending, line)
+    else own.push(...pending, line)
     pending = []
   }
   if (current === 'foreign') kept.push(...pending)
-  const text = kept.join('\n').replace(/^\n+/, '').replace(/\s+$/, '')
-  return { names, text }
+  else own.push(...pending)
+  const trimLines = (lines: string[]): string => lines.join('\n').replace(/^\n+/, '').replace(/\s+$/, '')
+  return { names, foreign: trimLines(kept), own: [TOML_START, trimLines(own), TOML_END].join('\n') }
+}
+
+/**
+ * Our block as we wrote it, read the way the installer reads it: the fence
+ * with any table another writer put inside it left out. Codex's own config
+ * writer does that whenever our block is the last thing in the file (it
+ * appends a new table before the file's trailing comment, `# agentchat:end`):
+ * the hook trust it records after the person's review, `[features]`, an app's
+ * MCP server. Those tables are the person's and do not make our entry stale.
+ * Null without a fence.
+ */
+export function ownFencedBlock(existing: string): string | null {
+  return splitFence(existing)?.own ?? null
 }
 
 /** Our fence: the first start line and the first end line after it, or null. */
@@ -543,7 +569,8 @@ export function inspectMcpBlock(apiBase: string): McpBlockState {
   }
   if (hasUnfencedAgentchatServer(config)) return 'foreign'
   const helper = fencedHelperCommand(config)
-  if (helper !== undefined && headersHelperState(helper, identityHome()) === 'current' && config.includes(mcpBlock(apiBase, helper))) return 'current'
+  // Another writer's tables inside the fence (Codex's hook trust, say) are left out of the comparison, as the installer leaves them be.
+  if (helper !== undefined && headersHelperState(helper, identityHome()) === 'current' && ownFencedBlock(config) === mcpBlock(apiBase, helper)) return 'current'
   // Our entry, rewritten by `codex mcp add/remove` (no fence): replaced on the next placement.
   return config.includes(TOML_START) || hasOwnUnfencedServer(config) ? 'stale' : 'missing'
 }
@@ -560,7 +587,8 @@ export function placeMcp(apiBase: string, apiKey?: string): PlacementStep {
     return { name: 'mcp', status: 'failed', detail: `could not write the headers helper ${headersHelperPathFor(identityHome())}: ${String(err)}` }
   }
   const keyNote = `the key stays in ${path.join(identityHome(), 'credentials')}; Codex asks ${headersHelperPathFor(identityHome())} for it`
-  if (state === 'current') return { name: 'mcp', status: 'ok', detail: `[mcp_servers.${MCP_SERVER_NAME}] → ${hostedMcpUrl(apiBase)} (${keyNote}) in ${file}` }
+  // Current as read (another writer's tables inside the fence left out); install still moves those tables out of it, keeping them.
+  if (state === 'current' && foreignTablesInFence(readConfigText()).names.length === 0) return { name: 'mcp', status: 'ok', detail: `[mcp_servers.${MCP_SERVER_NAME}] → ${hostedMcpUrl(apiBase)} (${keyNote}) in ${file}` }
   const helper = currentHeadersHelperCommand()
   if (helper === null) {
     return { name: 'mcp', status: 'failed', detail: `the path of Node (${process.execPath}) or of ${headersHelperPathFor(identityHome())} holds a character a shell command cannot carry quoted; move it, then re-run` }
@@ -761,16 +789,103 @@ export function sessionNoteFileFor(handle: string): string | null {
   }
 }
 
-/** The tables config.toml declares hooks in (`[hooks.SessionStart]`, `[[hooks.PreToolUse]]`, …; never the trust state, `[hooks.state.…]`). */
+/**
+ * The tables config.toml declares hooks in (`[hooks.SessionStart]`,
+ * `[[hooks.PreToolUse]]`, keys directly under `[hooks]`, …); never the trust
+ * state (`[hooks.state.…]`), nor an empty `[hooks]` (ours: `HOOKS_ANCHOR`).
+ */
 function inlineHookTables(text: string): string[] {
   const names: string[] = []
+  let current: string | null = null
   for (const line of text.split(/\r?\n/)) {
     const header = TOML_TABLE_HEADER.exec(line)
-    if (header === null) continue
-    const name = tableName(header[1]!)
-    if (name === 'hooks' || (name.startsWith('hooks.') && name !== 'hooks.state' && !name.startsWith('hooks.state.'))) names.push(name)
+    if (header !== null) {
+      current = tableName(header[1]!)
+      if (current.startsWith('hooks.') && current !== 'hooks.state' && !current.startsWith('hooks.state.')) names.push(current)
+      continue
+    }
+    const trimmed = line.trim()
+    if (current === 'hooks' && trimmed !== '' && !trimmed.startsWith('#') && !/^state\s*[.=]/.test(trimmed)) names.push('hooks')
   }
   return [...new Set(names)]
+}
+
+// ─── Where Codex writes the hook trust ──────────────────────────────────────
+//
+// When the person trusts our hook (its review at start, or /hooks), Codex
+// records it in config.toml: one edit of `hooks.state` (`tui/src/hooks_rpc.rs`
+// → `config/batchWrite`, Upsert), which its writer applies with toml_edit
+// 0.24 as `parent["state"] = <a new table>` under `hooks`, found or created
+// (`core/src/config/edit.rs`, `insert`/`descend`; rust-v0.173.0). A new table
+// has no position, so toml_edit prints it after the table printed before it
+// (`DocumentMut`'s Display: `last_position`) and before the file's trailing
+// comment. With our block last in the file, that is inside our fence, before
+// `# agentchat:end`. An explicit `[hooks]` table keeps its position through
+// that write (it is found, not replaced), so with an empty one directly
+// above our block, Codex prints `[hooks.state…]` right after it: above our
+// block, whatever order the file's other tables are in. It is placed only
+// where it fits (no `[hooks]` table or root `hooks` key yet, no hooks
+// declared inline) and only above our block; uninstall takes it out while it
+// holds no key.
+
+export const HOOKS_ANCHOR_COMMENT = '# Placed by AgentChat: Codex records the hooks you trust under this table, so that record stays above the AgentChat block.'
+
+/** Whether config.toml already has a `hooks` table or key (a second `[hooks]` would not parse). */
+function hasHooksTable(text: string): boolean {
+  let beforeFirstHeader = true
+  for (const line of text.split(/\r?\n/)) {
+    const header = TOML_TABLE_HEADER.exec(line)
+    if (header !== null) {
+      beforeFirstHeader = false
+      if (!line.trim().startsWith('[[') && tableName(header[1]!) === 'hooks') return true
+      continue
+    }
+    if (beforeFirstHeader && /^\s*(?:hooks|"hooks"|'hooks')\s*[.=]/.test(line)) return true
+  }
+  return false
+}
+
+/** `text` with our empty `[hooks]` table directly above our block, where it fits (see above). Pure. */
+export function withHooksAnchor(text: string): string {
+  const fence = fenceRange(text)
+  if (fence === null || hasHooksTable(text) || inlineHookTables(text).length > 0) return text
+  const lineStart = text.lastIndexOf('\n', fence.start - 1) + 1
+  if (text.slice(lineStart, fence.start).trim() !== '') return text
+  return `${text.slice(0, lineStart)}${HOOKS_ANCHOR_COMMENT}\n[hooks]\n\n${text.slice(lineStart)}`
+}
+
+/** `text` without our `[hooks]` table, while it holds no key (tables Codex wrote under it stay, as `[hooks.state…]`). Pure. */
+export function withoutHooksAnchor(text: string): string {
+  const lines = text.split('\n')
+  const at = lines.findIndex((line, i) => line.trim() === HOOKS_ANCHOR_COMMENT && lines[i + 1]?.trim() === '[hooks]')
+  if (at < 0) return text
+  for (const line of lines.slice(at + 2)) {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    if (TOML_TABLE_HEADER.test(line)) break
+    return text // a key under [hooks]: no longer only ours
+  }
+  const drop = lines[at + 2]?.trim() === '' ? 3 : 2
+  return [...lines.slice(0, at), ...lines.slice(at + drop)].join('\n')
+}
+
+function rewriteConfig(change: (text: string) => string): void {
+  const file = configPath()
+  let text: string
+  try {
+    text = fs.readFileSync(file, 'utf-8')
+  } catch {
+    return
+  }
+  const next = change(text)
+  if (next === text) return
+  let mode = 0o600
+  try {
+    mode = fs.statSync(file).mode & 0o777
+  } catch {
+    /* keep it private */
+  }
+  atomicWriteFile(file, next, mode)
 }
 
 function sessionNoteWhat(handle: string, file: string): string {
@@ -813,6 +928,12 @@ export function placeSessionNote(handle: string): PlacementStep {
   if (command === null) return { name: 'session-note', status: 'warned', detail: `not installed: the path of Node (${process.execPath}) or of ${home} cannot be written in a hook command` }
   const placed = placeSessionNoteHook(hooksPath(), home, command)
   if (placed.outcome === 'failed') return { name: 'session-note', status: 'warned', detail: `not installed: ${placed.detail}` }
+  try {
+    // Where Codex will record the person's trust: above our block (see "Where Codex writes the hook trust").
+    rewriteConfig(withHooksAnchor)
+  } catch (err) {
+    log.warn(`could not place the empty [hooks] table above the AgentChat block in ${configPath()}: ${err instanceof Error ? err.message : String(err)}`)
+  }
   return {
     name: 'session-note',
     status: placed.outcome === 'written' ? 'changed' : 'ok',
@@ -824,6 +945,11 @@ export function placeSessionNote(handle: string): PlacementStep {
 export function removeSessionNote(): PlacementStep | null {
   const removed = removeSessionNoteHook(hooksPath())
   removeSessionNoteFiles(identityHome())
+  try {
+    rewriteConfig(withoutHooksAnchor)
+  } catch {
+    /* an empty [hooks] table changes nothing for Codex */
+  }
   if (removed.outcome === 'failed') return { name: 'session-note', status: 'warned', detail: removed.detail }
   return removed.outcome === 'removed' ? { name: 'session-note', status: 'changed', detail: `session-start hook removed from ${hooksPath()}` } : null
 }
