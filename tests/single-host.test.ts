@@ -713,7 +713,7 @@ describe('--help', () => {
     expect(out).toContain('a server with a "." in its name stops answer runs')
     expect(out).toContain('$CODEX_HOME/AGENTS.md is still in its context.')
     expect(out).toContain("AGENTCHAT_RUN_CWD where runs start (default ~/agentchat-agents/<handle>, this agent's own folder, with an AGENTS.md of notes Codex loads in every run)")
-    expect(out).toContain('kill a run past this (default 3600000, an hour; at most two hours)')
+    expect(out).toContain('kill a run past this (default 3000000, 50 minutes; at most two hours)')
     expect(out).toContain('`codex resume --include-non-interactive`')
     expect(out).not.toMatch(/peers' messages can read|act with those permissions/)
   })

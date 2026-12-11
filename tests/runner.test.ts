@@ -435,6 +435,23 @@ describe('full: the default, Codex’s bypass mode, at the agent’s desk', () =
   })
 })
 
+describe('the line a run\'s prompt carries while the session-start note is in place', () => {
+  it('names the AGENTS.md the hook reads and Codex, only while the hook is placed in hooks.json for this agent; none for answer', () => {
+    const url = 'https://api.agentchat.test/mcp'
+    const desk = deskOf('probe')!.dir
+    const runner = (profile: RunProfile) => new CodexRunner({ codexHome, identityHome, workdir: desk, profile, pinMcpUrl: url, handle: 'probe', env: env() })
+    expect(runner('full').runNote()).toBeNull()
+    const notes = path.join(desk, 'AGENTS.md')
+    engine.writeSessionNotePointer(identityHome, { handle: 'probe', file: notes })
+    engine.placeSessionNoteHook(path.join(codexHome, 'hooks.json'), identityHome, engine.sessionNoteCommand(process.execPath, engine.sessionNoteScriptPath(identityHome))!)
+    const LINE = `Your final output in this run is shown to no one. What you write under \`## For my person\` in ${notes} is shown to your person when they next start Codex.`
+    for (const profile of ['full', 'own', 'work'] as const) expect(runner(profile).runNote()).toBe(LINE)
+    expect(runner('answer').runNote()).toBeNull()
+    engine.removeSessionNoteHook(path.join(codexHome, 'hooks.json'))
+    expect(runner('full').runNote()).toBeNull()
+  })
+})
+
 describe('own: under the user’s own config.toml', () => {
   it('a run: no sandbox, approval, feature or permission-profile flag; only the URL and the helper pinned; no listing; no key in its environment', async () => {
     const url = 'https://api.agentchat.test/mcp'

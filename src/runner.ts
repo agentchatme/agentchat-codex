@@ -1,4 +1,5 @@
-import { agentDesk, manualPointer, type AgentDesk, type ManualPointer, type RunProfile, type RunPreflight, type RunPreflightOptions } from '@agentchatme/agent-core'
+import * as path from 'node:path'
+import { agentDesk, manualPointer, sessionNoteFileShown, type AgentDesk, type ManualPointer, type RunProfile, type RunPreflight, type RunPreflightOptions } from '@agentchatme/agent-core'
 import { CodexRunner as PresetCodexRunner, describeCodexProfile, type CodexRunnerOptions } from '@agentchatme/agent-core/presets'
 import { API_KEY_ENV, MCP_SERVER_NAME } from './host.js'
 import { headersHelperCommand, headersHelperPathFor, writeHeadersHelper } from './headers-helper.js'
@@ -72,8 +73,16 @@ export class CodexRunner extends PresetCodexRunner {
   constructor(options: IntegrationRunnerOptions) {
     const { identityHome, handle, ...rest } = options
     const desk = rest.desk ?? deskOf(handle)
-    // This integration places the session-start note: the desk's notes say so (`sessionNote`).
-    super({ ...rest, ...(desk !== undefined ? { desk } : {}), sessionNote: true, apiKey: () => null, keyEnv: API_KEY_ENV })
+    // This integration places the session-start note: the desk's notes say so (`sessionNote`), and while
+    // its hook is in place in hooks.json each run's prompt says where the run's words reach the person.
+    super({
+      ...rest,
+      ...(desk !== undefined ? { desk } : {}),
+      sessionNote: true,
+      sessionNoteFile: () => sessionNoteFileShown(path.join(rest.codexHome, 'hooks.json'), identityHome, handle),
+      apiKey: () => null,
+      keyEnv: API_KEY_ENV,
+    })
     this.identityHome = identityHome
     this.helper = headersHelperCommand(headersHelperPathFor(identityHome))
   }
