@@ -1,3 +1,4 @@
+import * as fs from 'node:fs'
 import * as path from 'node:path'
 import {
   alwaysOnOptedOut,
@@ -5,13 +6,12 @@ import {
   alwaysOnState,
   createIdentityCommands,
   DEFAULT_API_BASE,
-  DEFAULT_RUN_PROFILE,
   describeRunProfileOrigin,
   describeServiceSwitches,
   describeSwitchOrigin,
   switchReading,
-  PEER_RUN_WARNING,
   fetchServedTexts,
+  foldersLeft,
   hostedMcpUrl,
   integrationDisabledBy,
   INTEGRATION_ENV,
@@ -26,8 +26,11 @@ import {
   recordOfferDeclined,
   renderAnchorBlock,
   renderDeclinedBlock,
+  removeEmptyFolders,
   resolveRunProfile,
+  RUN_CWD_ENV,
   RUN_PROFILE_ENV,
+  sameFolder,
   SWITCH_CHANGE_HINT,
   workdirExposesHome,
   writeOfferAt,
@@ -43,10 +46,10 @@ import {
   type ServiceSwitches,
   type StatusContext,
 } from '@agentchatme/agent-core'
-import { codexAnswerFallbackWorkdir, deniedAncestorOf } from '@agentchatme/agent-core/presets'
-import { CLIENT, identityHome, anchorFile, anchorLoadNote, codexHome, invocation, LABEL, resolveRunWorkdir, runWorkdirFor } from './host.js'
+import { deniedAncestorOf } from '@agentchatme/agent-core/presets'
+import { CLIENT, identityHome, anchorFile, anchorLoadNote, codexHome, formerRunWorkdirsFor, invocation, LABEL, resolveRunWorkdir } from './host.js'
 import { checkPlacement, hostedToolsProblem, placeAll, placementMark, placementProblemOf, skillPresent, unplaceIdentity, type PlacementIdentity } from './placement.js'
-import { CodexRunner, codexIsLoggedIn, guardsHomeWorkdir, inspectCodexRuntime, OWN_PROFILE_LINE, OWN_PROFILE_WARNING, profileNote } from './runner.js'
+import { CodexRunner, codexIsLoggedIn, deskOf, inspectCodexRuntime, profileNote, profileSummary } from './runner.js'
 import { keptSwitches, listenerServiceCurrent, ensureListenerService, type EnsureResult } from './service.js'
 import { VERSION } from './version.js'
 import { homeIdentity } from './home-identity.js'
@@ -126,11 +129,11 @@ const profile: HostProfile = {
       ...runtime,
       ...(await placementChecks(ctx.fix === true, ctx, ctx.manual)),
       serviceCheck(ctx.fix === true),
-      workdirCheck(),
+      workdirCheck(ctx.fix === true),
       profileCheck(),
       switchesCheck(),
-      // The runner's own gate needs a working, signed-in Codex first; the checks above say when it is not.
-      ...(runtime.every((c) => c.verdict === 'PASS') ? [await preflightCheck()] : []),
+      // The runner's own gate needs a working, signed-in Codex first (and a working root: an agent); the checks above say when it is not.
+      ...(runtime.every((c) => c.verdict === 'PASS') && runSettings().workdir !== null ? [await preflightCheck()] : []),
       integrationCheck(),
       ...[leaseCheck()].filter((c): c is DoctorCheck => c !== null),
       // Last of the checks, so the shared doctor's setup verdict is the last line and its exit code the command's.
@@ -144,8 +147,10 @@ const profile: HostProfile = {
     const identity = currentPlacementIdentity(ctx)
     const lines = ['Placement:', ...checkPlacement(identity, ctx.manual).map((c) => `  ${placementMark(c)} ${c.name}: ${c.detail}`)]
     // What a peer-started run may do, and where that comes from (set here, saved, the installed service's, or the default).
+    const workdir = workdirCheck(false)
+    lines.push(`  ${workdir.verdict === 'PASS' ? '✓' : '✗'} runs start in: ${workdir.detail}`)
     const settings = runSettings()
-    lines.push(`  ${settled(settings) ? '✓' : '✗'} run profile: ${settings.profile}${profileNote(settings.profile)} (${profileOrigin(settings)})`)
+    lines.push(`  ${settled(settings) ? '✓' : '✗'} reply runs: ${settings.profile}${profileNote(settings.profile)} (${profileOrigin(settings)})`)
     const others = settings.switches.readings.filter((r) => r.name !== RUN_PROFILE_ENV && r.value !== null).map(describeSwitchOrigin)
     if (others.length > 0) lines.push(`  switches kept for the service: ${others.join('; ')}`)
     if (identity) {
@@ -219,23 +224,32 @@ function serviceCheck(fix: boolean): DoctorCheck {
 /**
  * The profile and working root runs use. The kept switches say what the
  * service is written with (agent-core: set in this shell, else saved, else
- * what the installed service carried, else the default); the daemon's own
- * status file says what it runs now, and is what is shown once it has written
- * one. `differs` names what the next install, login, register, recover,
- * `daemon install` or `doctor --fix` would change: a value this shell sets,
- * or a kept value the daemon does not run yet.
+ * what the installed service carried, else the default); the working root is
+ * the agent's desk unless `AGENTCHAT_RUN_CWD` names another (none while no
+ * agent is signed in). The daemon's own status file says what it runs now,
+ * and is what is shown once it has written one. `differs` names what the next
+ * install, login, register, recover, `daemon install` or `doctor --fix` would
+ * change: a value this shell sets, or a kept value the daemon does not run yet.
  */
-function runSettings(): { profile: RunProfile; workdir: string; differs: string | null; switches: ServiceSwitches } {
+function runSettings(): { profile: RunProfile; workdir: string | null; handle: string | null; differs: string | null; switches: ServiceSwitches } {
   const switches = keptSwitches()
-  const kept = { profile: resolveRunProfile(switches.env), workdir: resolveRunWorkdir(identityHome(), switches.env) }
+  const handle = homeIdentity(identityHome())?.handle ?? null
+  let workdir: string | null = null
+  try {
+    workdir = resolveRunWorkdir(identityHome(), handle, switches.env).workdir
+  } catch {
+    // A handle that names no folder: no desk.
+    workdir = null
+  }
+  const kept = { profile: resolveRunProfile(switches.env), workdir }
   const status = readIntegrationStatus(identityHome())
-  if (status === null || !isRunProfile(status.profile)) return { ...kept, differs: null, switches }
+  if (status === null || !isRunProfile(status.profile)) return { ...kept, handle, differs: null, switches }
   const recorded = { profile: status.profile, workdir: status.workdir ?? kept.workdir }
   const changes = [
     recorded.profile !== kept.profile ? `profile ${kept.profile}` : null,
-    path.resolve(recorded.workdir) !== kept.workdir ? `working root ${kept.workdir}` : null,
+    recorded.workdir !== null && kept.workdir !== null && path.resolve(recorded.workdir) !== kept.workdir ? `working root ${kept.workdir}` : null,
   ].filter((c): c is string => c !== null)
-  return { ...recorded, differs: changes.length > 0 ? changes.join(' and ') : null, switches }
+  return { ...recorded, handle, differs: changes.length > 0 ? changes.join(' and ') : null, switches }
 }
 
 /** ` (the daemon's; … the next registration would set …)` when the daemon does not run the kept settings. */
@@ -262,69 +276,95 @@ function profileOrigin(settings: ReturnType<typeof runSettings>): string {
   return settings.differs === null ? origin : `the daemon's, from its status; kept: ${origin}; the next install, login, register, recover, \`daemon install\` or \`doctor --fix\` would set ${settings.differs}`
 }
 
-/** The runner the daemon builds, for the settings it runs with (`runSettings`), its hosted server's URL pinned as the daemon pins it. */
-function daemonRunner(settings: ReturnType<typeof runSettings> = runSettings()): CodexRunner {
+/** The runner the daemon builds, for the settings it runs with (`runSettings`), its hosted server's URL pinned as the daemon pins it; null while there is no working root (no agent). */
+function daemonRunner(settings: ReturnType<typeof runSettings> = runSettings()): CodexRunner | null {
+  if (settings.workdir === null) return null
   const apiBase = homeIdentity(identityHome())?.apiBase ?? DEFAULT_API_BASE
-  return new CodexRunner({ codexHome: codexHome(), identityHome: identityHome(), workdir: settings.workdir, profile: settings.profile, pinMcpUrl: hostedMcpUrl(apiBase) })
+  const handle = settings.handle
+  return new CodexRunner({ codexHome: codexHome(), identityHome: identityHome(), workdir: settings.workdir, profile: settings.profile, pinMcpUrl: hostedMcpUrl(apiBase), ...(handle !== null ? { handle } : {}) })
+}
+
+/** Where runs start, in words: `~/agentchat-agents/<handle>, this agent's own folder`, or the folder AGENTCHAT_RUN_CWD names. */
+function workdirWords(settings: ReturnType<typeof runSettings>): string {
+  const runner = daemonRunner(settings)
+  if (runner === null) return "this agent's own folder (~/agentchat-agents/<handle>), made when it signs in"
+  const dir = runner.workdir()
+  const desk = deskOf(settings.handle)?.dir
+  return desk !== undefined && sameFolder(dir, desk) ? `${dir}, this agent's own folder` : dir
 }
 
 /**
- * The run's working root. One that is the home folder or contains it is no
- * own or answer run's (those work in an empty folder of their own), and
- * `work`/`full` runs there would see the whole home. One that contains `$CODEX_HOME` holds
- * the key (`.env`, `agentchat/credentials`), which an answer run's
- * `apply_patch` could then read.
+ * The run's working root: by default the agent's desk,
+ * `~/agentchat-agents/<handle>`, outside `$CODEX_HOME` and the identity home.
+ * One that is the home folder or contains it is no run's: runs work in the
+ * desk instead. One that contains `$CODEX_HOME` holds the key (`.env`,
+ * `agentchat/credentials`), which an answer run's `apply_patch` could then
+ * read. The working roots releases before 0.9.0 used by default are removed
+ * when empty (here on `--fix`, and by the daemon); one with anything left in
+ * it is named.
  */
-export function workdirCheck(): DoctorCheck {
+export function workdirCheck(fix: boolean = false): DoctorCheck {
   const settings = runSettings()
   const workdir = settings.workdir
   const note = settingsNote(settings)
-  const fix = `point AGENTCHAT_RUN_CWD at a folder of its own (or set it to the default, ${runWorkdirFor(identityHome())}), then \`${invocation()} daemon install\``
+  const desk = deskOf(settings.handle)?.dir ?? '~/agentchat-agents/<handle>'
+  if (workdir === null) return { name: 'run-workdir', verdict: 'PASS', detail: workdirWords(settings) }
+  const repair = `point AGENTCHAT_RUN_CWD at a folder of its own (or set it to ${desk}, this agent's own folder), then \`${invocation()} daemon install\``
   if (workdirExposesHome(workdir)) {
     return {
       name: 'run-workdir',
       verdict: 'WARN',
-      detail: `${workdir}${note} is your home folder or contains it — ${
-        guardsHomeWorkdir(settings.profile) ? `${settings.profile} runs work in ${codexAnswerFallbackWorkdir(codexHome())} instead` : "a run started by a peer's message there can see everything under it"
-      }; ${fix}`,
+      detail: `${workdir}${note} is your home folder or contains it — runs start in ${desk}, this agent's own folder, instead; ${repair}`,
     }
   }
   if (deniedAncestorOf(codexHome(), [workdir]) !== null) {
     const what = path.resolve(workdir) === codexHome() ? 'is $CODEX_HOME' : `contains ${codexHome()}`
-    return { name: 'run-workdir', verdict: 'WARN', detail: `${workdir}${note} ${what}, where the key is (.env, agentchat/credentials): a run working there can read it — ${fix}` }
+    return { name: 'run-workdir', verdict: 'WARN', detail: `${workdir}${note} ${what}, where the key is (.env, agentchat/credentials): a run working there can read it — ${repair}` }
   }
-  return { name: 'run-workdir', verdict: 'PASS', detail: `${workdir}${note}` }
+  const former = formerRunWorkdirsFor(identityHome())
+  const removed = fix ? removeEmptyFolders(former, workdir) : []
+  const left = foldersLeft(former, workdir)
+  // A kept AGENTCHAT_RUN_CWD that names a former default is read as no choice, and the next registration drops it: said, so the kept switch does not mislead.
+  const dropped = (settings.switches.dropped ?? []).find((d) => d.name === RUN_CWD_ENV)
+  const notes = [
+    ...(dropped !== undefined ? [`the kept ${RUN_CWD_ENV}=${dropped.value} names a former default, so it is read as no choice (\`${invocation()} doctor --fix\` or the next install drops it)`] : []),
+    ...(removed.length > 0 ? [`removed the empty former default ${removed.join(', ')}`] : []),
+    // Not broken: a folder runs no longer use, with what an earlier run left in it.
+    ...left.map((dir) => {
+      let empty = false
+      try {
+        empty = fs.readdirSync(dir).length === 0
+      } catch {
+        /* unreadable: said as not empty */
+      }
+      return empty ? `the former default ${dir} is empty and no longer used (\`${invocation()} doctor --fix\` removes it)` : `the former default ${dir} is no longer used and still holds files: move what you want to keep, then delete it`
+    }),
+  ]
+  return { name: 'run-workdir', verdict: 'PASS', detail: `${workdirWords(settings)}${note}${notes.length > 0 ? `; ${notes.join('; ')}` : ''}` }
 }
 
 /**
- * What a run started by a peer's message may do, in plain words. `own` (the
- * default): the user's own Codex permission settings, with anything that would
- * ask refused, the sentence that says peers' runs act with them, and the one
- * thing Codex's sandboxes cannot keep from a run's shell (the key file).
- * `answer`: the AgentChat tools and nothing else. `work` and `full` are the
- * operator's opt-in, said with the engine's own warning (`PEER_RUN_WARNING`).
+ * What a run started by a peer's message may do, in plain words, and where it
+ * starts. A WARN only for what is not right: a kept value the daemon does not
+ * run yet. `own`: Codex's sandboxes never restrict reads, so a run's shell can
+ * read the key file (said, as a fact). `answer`: the AgentChat tools and
+ * nothing else; `$CODEX_HOME/AGENTS.md` is still in its context.
  */
 export function profileCheck(): DoctorCheck {
   const settings = runSettings()
   const origin = profileOrigin(settings)
-  if (settings.profile === 'work' || settings.profile === 'full') {
-    return { name: 'run-profile', verdict: 'WARN', detail: `${settings.profile}: ${PEER_RUN_WARNING} (${origin}; ${DEFAULT_RUN_PROFILE} is the default)` }
-  }
   const verdict = settled(settings) ? 'PASS' : 'WARN'
-  const workdir = daemonRunner(settings).workdir()
-  // A string compare: the pinned engine names the profiles.
-  if ((settings.profile as string) === 'own') {
+  const where = workdirWords(settings)
+  if (settings.profile === 'answer') {
+    const root = daemonRunner(settings)?.workdir() ?? 'its working root'
     return {
       name: 'run-profile',
       verdict,
-      detail: `own: ${OWN_PROFILE_LINE}; ${OWN_PROFILE_WARNING} (runs work in ${workdir}; Codex's sandboxes never restrict reads, so a run's shell can read ${path.join(identityHome(), 'credentials')}; ${origin})`,
+      detail: `answer: the AgentChat tools only — no shell, no web, no file tool (apply_patch reads ${root} alone and writes nothing), no other MCP server, no project AGENTS.md; ${anchorFile()} is still in its context (${origin})`,
     }
   }
-  return {
-    name: 'run-profile',
-    verdict,
-    detail: `answer: the AgentChat tools only — no shell, no web, no file tool (apply_patch reads ${workdir} alone and writes nothing), no other MCP server, no project AGENTS.md; ${anchorFile()} is still in its context (${origin})`,
-  }
+  const readsKey = settings.profile === 'own' ? `; Codex's sandboxes never restrict reads, so a run's shell can read ${path.join(identityHome(), 'credentials')}` : ''
+  return { name: 'run-profile', verdict, detail: `${settings.profile}: ${profileSummary(settings.profile)} (runs start in ${where}${readsKey}; ${origin})` }
 }
 
 /**
@@ -348,7 +388,9 @@ export function switchesCheck(): DoctorCheck {
  * is none.
  */
 export async function preflightCheck(): Promise<DoctorCheck> {
-  const pre = await daemonRunner().preflight()
+  const runner = daemonRunner()
+  if (runner === null) return { name: 'run-preflight', verdict: 'PASS', detail: 'not checked: no agent is signed in here, so runs have no working root yet' }
+  const pre = await runner.preflight()
   return pre.ok
     ? { name: 'run-preflight', verdict: 'PASS', detail: 'the daemon can start a run (the runner\'s preflight passes)' }
     : { name: 'run-preflight', verdict: 'FAIL', detail: `no run starts: ${pre.detail ?? 'the runner\'s preflight failed'}` }
@@ -418,7 +460,7 @@ function leaseCheck(): DoctorCheck | null {
 
 /** What `ensureListenerService` did, as the engine's setup flow reads it. */
 export function listenerEnsureOf(result: EnsureResult): ListenerEnsure {
-  return { outcome: result.outcome, detail: result.outcome === 'opted_out' ? null : (result.detail ?? null) }
+  return { outcome: result.outcome, detail: result.outcome === 'opted_out' ? null : (result.detail ?? null), ...(result.notes !== undefined ? { notes: result.notes } : {}) }
 }
 
 const commands = createIdentityCommands(profile)

@@ -4,10 +4,10 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import * as engine from '@agentchatme/agent-core'
-import { manualPointer, MANUAL_URL, PEER_RUN_WARNING, resolveManualPointer, RUN_PROFILES, type RunProfile } from '@agentchatme/agent-core'
+import { manualPointer, MANUAL_URL, resolveManualPointer, RUN_PROFILES, type RunProfile } from '@agentchatme/agent-core'
 import * as presets from '@agentchatme/agent-core/presets'
 import { codexRunArgs } from '@agentchatme/agent-core/presets'
-import { CodexRunner, OWN_PROFILE_LINE, OWN_PROFILE_WARNING, guardsHomeWorkdir, profileNote, profileSummary, runPointer } from '../src/runner.js'
+import { CodexRunner, OWN_PROFILE_LINE, deskOf, profileNote, profileSummary, runPointer } from '../src/runner.js'
 import { headersHelperCommand, headersHelperPathFor } from '../src/headers-helper.js'
 import { installFakeCodex, readListings, readRuns, type FakeCodex } from './helpers/fake-codex.js'
 
@@ -25,13 +25,7 @@ let codexHome: string
 let identityHome: string
 const KEY = 'ac_live_' + 'k'.repeat(40)
 
-/**
- * Whether the engine this build runs on has the `own` profile. The pin moves to
- * that engine at the release step; until then the tests that need it skip,
- * and pass with the new engine linked in.
- */
-const ENGINE_HAS_OWN = (RUN_PROFILES as readonly string[]).includes('own')
-const OWN = 'own' as RunProfile
+const OWN: RunProfile = 'own'
 const OTHER_KEY = 'ac_live_' + 'o'.repeat(40)
 /** `-c mcp_servers.agentchat.http_headers_helper=<the identity home's helper>`, as every run of this integration carries it. */
 const HELPER_PIN = (): string[] => ['-c', `mcp_servers.agentchat.http_headers_helper=${JSON.stringify(headersHelperCommand(headersHelperPathFor(identityHome))!)}`]
@@ -72,8 +66,8 @@ const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({
   FAKE_CODEX_MCP_LIST_RECORD: fake.listRecordPath,
   ...extra,
 })
-const runner = (profile: 'answer' | 'work' | 'full', extra: Record<string, string> = {}, dir: string = workdir) =>
-  new CodexRunner({ codexHome, identityHome, workdir: dir, profile, env: env(extra) })
+const runner = (profile: RunProfile, extra: Record<string, string> = {}, dir: string = workdir, handle?: string) =>
+  new CodexRunner({ codexHome, identityHome, workdir: dir, profile, env: env(extra), ...(handle !== undefined ? { handle } : {}) })
 
 /** The answer flags after `-C <workdir>`, as Codex 0.154.0 reads them (agent-core's Codex preset). */
 const ANSWER_FLAGS = [
@@ -111,7 +105,7 @@ const ANSWER_FLAGS = [
 
 describe('the permission profiles, as codex exec flags', () => {
   it('answer: no sandbox flag; its own permission profile reads the working root only, no shell, no file or image tool, no plugins, connectors, memories or web search, no project AGENTS.md; approvals never asked', () => {
-    expect(codexRunArgs('answer', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', '/w', ...ANSWER_FLAGS, '-'])
+    expect(codexRunArgs('answer', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '-C', '/w', ...ANSWER_FLAGS, '-'])
   })
 
   it('REGRESSION GUARD: an answer run never gets a sandbox that reads the whole disk, a shell, or a bypass', () => {
@@ -130,7 +124,6 @@ describe('the permission profiles, as codex exec flags', () => {
       'exec',
       '--json',
       '--skip-git-repo-check',
-      '--ephemeral',
       '-C',
       '/w',
       '--sandbox',
@@ -146,7 +139,6 @@ describe('the permission profiles, as codex exec flags', () => {
       'exec',
       '--json',
       '--skip-git-repo-check',
-      '--ephemeral',
       '-C',
       '/w',
       '--dangerously-bypass-approvals-and-sandbox',
@@ -271,14 +263,17 @@ describe('CodexRunner', () => {
     expect(readRuns(fake)).toHaveLength(3)
   })
 
-  it('a working root that is the home folder: answer runs work in their own empty folder under CODEX_HOME; work keeps the operator’s choice', async () => {
-    const answer = runner('answer', {}, fakeHome)
-    expect(answer.workdir()).toBe(path.join(codexHome, 'agentchat-answer-workdir'))
+  it('a working root that is the home folder: runs of every profile work in the agent’s desk instead, with its AGENTS.md', async () => {
+    const desk = path.join(fakeHome, 'agentchat-agents', 'probe')
+    for (const profile of RUN_PROFILES) expect(runner(profile, {}, fakeHome, 'probe').workdir()).toBe(desk)
+    const answer = runner('answer', {}, fakeHome, 'probe')
     expect(await answer.preflight()).toEqual({ ok: true })
     await answer.start({ kind: 'wake', prompt: 'P', runId: 'h1', budgetMs: 10_000 })
     const run = readRuns(fake)[0]!
-    expect(run.argv[run.argv.indexOf('-C') + 1]).toBe(path.join(codexHome, 'agentchat-answer-workdir'))
-    expect(runner('work', {}, fakeHome).workdir()).toBe(fakeHome)
+    expect(run.argv[run.argv.indexOf('-C') + 1]).toBe(desk)
+    expect(fs.readdirSync(desk)).toEqual(['AGENTS.md'])
+    // Without an agent (no handle): the empty folder of its own, as before.
+    expect(runner('full', {}, fakeHome).workdir()).toBe(path.join(codexHome, 'agentchat-answer-workdir'))
   })
 
   it('an invite run uses the invite prompt; work lists no MCP servers', async () => {
@@ -395,34 +390,92 @@ describe('the prompt’s last line and the profile words', () => {
     expect(pointerFor(OWN, skill, null)).toContain(MANUAL_URL)
   })
 
-  it('every profile is said plainly: own in one line with the honest sentence, work and full with the engine’s warning', () => {
+  it('every profile is said plainly, in one line, with no warning', () => {
     expect(OWN_PROFILE_LINE).toBe('reply runs use your own Codex permission settings, with anything that would ask refused')
-    expect(profileSummary('own')).toBe(`${OWN_PROFILE_LINE}; runs started by peers' messages act with those permissions`)
+    expect(profileSummary('full')).toBe("Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can")
+    expect(profileSummary('own')).toBe(OWN_PROFILE_LINE)
     expect(profileNote('own')).toBe(` — ${profileSummary('own')}`)
+    expect(profileSummary('work')).toBe('the workspace-write sandbox, never asking')
     expect(profileSummary('answer')).toBe('the AgentChat tools only — no shell, no web, no file tool, no other MCP server')
-    for (const profile of ['work', 'full']) expect(profileNote(profile)).toContain(PEER_RUN_WARNING)
-    expect(guardsHomeWorkdir('own')).toBe(true)
-    expect(guardsHomeWorkdir('answer')).toBe(true)
-    expect(guardsHomeWorkdir('full')).toBe(false)
+    for (const profile of [...RUN_PROFILES, 'yolo']) expect(profileSummary(profile)).not.toMatch(/peers' messages|warn|danger|careful/i)
   })
 
-  it.skipIf(!ENGINE_HAS_OWN)('the own words are the engine’s', () => {
-    const words = engine as unknown as { ownProfileLine: (label: string) => string; OWN_RUN_WARNING: string }
-    expect(OWN_PROFILE_LINE).toBe(words.ownProfileLine('Codex'))
-    expect(OWN_PROFILE_WARNING).toBe(words.OWN_RUN_WARNING)
+  it('the own and full words are the engine’s', () => {
+    expect(OWN_PROFILE_LINE).toBe(engine.ownProfileLine('Codex'))
+    expect(profileSummary('full')).toContain(engine.FULL_PROFILE_LINE)
   })
 })
 
-describe.skipIf(!ENGINE_HAS_OWN)('own: the agent itself, under the user’s own config.toml', () => {
+describe('full: the default, Codex’s bypass mode, at the agent’s desk', () => {
   it('the default when AGENTCHAT_RUN_PROFILE is unset; an unknown value is answer', () => {
-    expect(engine.resolveRunProfile({})).toBe(OWN)
+    expect(engine.resolveRunProfile({})).toBe('full')
     expect(engine.resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'yolo' })).toBe('answer')
   })
 
+  it('a run: bypass mode, the URL and the helper pinned, no listing, no key in its environment, its session kept, at the desk with its AGENTS.md', async () => {
+    const url = 'https://api.agentchat.test/mcp'
+    const desk = deskOf('probe')!.dir
+    expect(desk).toBe(path.join(fakeHome, 'agentchat-agents', 'probe'))
+    const r = new CodexRunner({ codexHome, identityHome, workdir: desk, profile: 'full', pinMcpUrl: url, handle: 'probe', env: env({ AGENTCHAT_API_KEY: OTHER_KEY }) })
+    expect(r.args()).toEqual(['exec', '--json', '--skip-git-repo-check', '-C', desk, '--dangerously-bypass-approvals-and-sandbox', '-c', `mcp_servers.agentchat.url=${JSON.stringify(url)}`, ...HELPER_PIN(), '-'])
+    expect(await r.preflight()).toEqual({ ok: true })
+    expect((await r.start({ kind: 'wake', prompt: 'P', runId: 'full-1', budgetMs: 10_000 })).state).toBe('ok')
+    expect(readListings(fake)).toEqual([])
+    const [run] = readRuns(fake)
+    expect(run!.argv).toEqual(r.args())
+    expect(run!.env.AGENTCHAT_API_KEY).toBeUndefined()
+    const notes = fs.readFileSync(path.join(desk, 'AGENTS.md'), 'utf-8')
+    expect(notes).toContain('@probe')
+    expect(notes).toContain(path.join(codexHome, 'sessions'))
+    // This integration places the session-start note, so its desks say what is shown to the person.
+    expect(notes).toContain("Anything in this file under a heading `## For my person` is shown to @probe's person when they next start Codex, in any folder.")
+    expect(notes).toContain('The final output of a run AgentChat starts is not shown to anyone; what is written under `## For my person` reaches the person.')
+    // Its runs carry the listener marker, so that note stays silent in them.
+    expect(run!.env.AGENTCHAT_LISTENER_RUN).toBe('1')
+  })
+})
+
+describe('the line a run gets while the session-start note is in place', () => {
+  it('goes in as the run\'s developer instructions, naming the AGENTS.md the hook reads; none for answer, none without the hook; after the served text where the person set their own developer_instructions', () => {
+    const url = 'https://api.agentchat.test/mcp'
+    const desk = deskOf('probe')!.dir
+    const runner = (profile: RunProfile) => new CodexRunner({ codexHome, identityHome, workdir: desk, profile, pinMcpUrl: url, handle: 'probe', env: env() })
+    const instructions = (args: string[]): string | undefined => args.find((a) => a.startsWith('developer_instructions='))
+    expect(instructions(runner('full').args())).toBeUndefined()
+    const notes = path.join(desk, 'AGENTS.md')
+    engine.writeSessionNotePointer(identityHome, { handle: 'probe', file: notes })
+    engine.placeSessionNoteHook(path.join(codexHome, 'hooks.json'), identityHome, engine.sessionNoteCommand(process.execPath, engine.sessionNoteScriptPath(identityHome))!)
+    const LINE = `Your final output in this run is shown to no one. What you write under \`## For my person\` in ${notes} is shown to your person when they next start Codex.`
+    for (const profile of ['full', 'own', 'work'] as const) {
+      const args = runner(profile).args()
+      expect(instructions(args)).toBe(`developer_instructions=${JSON.stringify(`${LINE}\n`)}`)
+      // The helper pin and the prompt positional stay where they were.
+      expect(args).toContain(HELPER_PIN()[1]!)
+      expect(args.at(-1)).toBe('-')
+      expect(runner(profile).runNote()).toBeNull()
+    }
+    expect(instructions(runner('answer').args())).toBeUndefined()
+    // The person's own developer_instructions: never overridden; the line goes after the served text (the engine's join).
+    const config = path.join(codexHome, 'config.toml')
+    const before = fs.existsSync(config) ? fs.readFileSync(config, 'utf-8') : ''
+    fs.writeFileSync(config, `developer_instructions = "my own"\n${before}`)
+    expect(instructions(runner('full').args())).toBeUndefined()
+    expect(runner('full').runNote()).toBe(LINE)
+    fs.writeFileSync(config, `${before}\n[profiles.deep]\ndeveloper_instructions = "my own"\n`)
+    expect(instructions(runner('full').args())).toBeUndefined()
+    expect(runner('full').runNote()).toBe(LINE)
+    fs.writeFileSync(config, before)
+    engine.removeSessionNoteHook(path.join(codexHome, 'hooks.json'))
+    expect(instructions(runner('full').args())).toBeUndefined()
+    expect(runner('full').runNote()).toBeNull()
+  })
+})
+
+describe('own: under the user’s own config.toml', () => {
   it('a run: no sandbox, approval, feature or permission-profile flag; only the URL and the helper pinned; no listing; no key in its environment', async () => {
     const url = 'https://api.agentchat.test/mcp'
     const r = new CodexRunner({ codexHome, identityHome, workdir, profile: OWN, pinMcpUrl: url, env: env({ AGENTCHAT_API_KEY: OTHER_KEY }) })
-    expect(r.args()).toEqual(['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', workdir, '-c', `mcp_servers.agentchat.url=${JSON.stringify(url)}`, ...HELPER_PIN(), '-'])
+    expect(r.args()).toEqual(['exec', '--json', '--skip-git-repo-check', '-C', workdir, '-c', `mcp_servers.agentchat.url=${JSON.stringify(url)}`, ...HELPER_PIN(), '-'])
     expect(await r.preflight()).toEqual({ ok: true })
     expect((await r.start({ kind: 'wake', prompt: 'P', runId: 'own-1', budgetMs: 10_000 })).state).toBe('ok')
     expect(readListings(fake)).toEqual([])
@@ -435,8 +488,8 @@ describe.skipIf(!ENGINE_HAS_OWN)('own: the agent itself, under the user’s own 
     expect(Object.values(r.env())).not.toContain(OTHER_KEY)
   })
 
-  it('a home-folder working root: own runs work in the empty folder answer runs use', () => {
-    expect(runner(OWN as 'answer', {}, fakeHome).workdir()).toBe(path.join(codexHome, 'agentchat-answer-workdir'))
+  it('a home-folder working root: own runs work in the agent’s desk', () => {
+    expect(runner(OWN, {}, fakeHome, 'probe').workdir()).toBe(path.join(fakeHome, 'agentchat-agents', 'probe'))
   })
 })
 

@@ -181,7 +181,7 @@ describe.skipIf(!serviceOs)('a run profile set once survives every command that 
 
     // status and doctor say the profile and where it came from.
     const status = await run(['status'])
-    expect(status.out).toMatch(/run profile: answer — .*\(AGENTCHAT_RUN_PROFILE=answer, saved \d{4}-\d{2}-\d{2}\)/)
+    expect(status.out).toMatch(/reply runs: answer — .*\(AGENTCHAT_RUN_PROFILE=answer, saved \d{4}-\d{2}-\d{2}\)/)
     const doctor = await run(['doctor'])
     expect(doctor.out).toMatch(/run-profile: answer: .*\(AGENTCHAT_RUN_PROFILE=answer, saved \d{4}-\d{2}-\d{2}\)/)
     expect(doctor.out).toMatch(/switches: AGENTCHAT_RUN_PROFILE=answer, saved .*service-switches\.json\) — only a command run from a shell that sets a switch changes it/)
@@ -208,6 +208,17 @@ describe.skipIf(!serviceOs)('a run profile set once survives every command that 
     expect((await run([])).code).toBe(0)
     expect(definedProfile()).toBe('own')
     expect(saved()['AGENTCHAT_RUN_PROFILE']?.value).toBe('own')
+  })
+
+  it('an install that never chose a profile, registered by 0.6.0 to 0.8.x: the registration that moves it to full says so once, with how to keep own', { timeout: 120_000 }, async () => {
+    expect((await run([])).code).toBe(0)
+    fs.writeFileSync(path.join(home(), 'always-on.installed-version'), '0.8.4\n')
+    const login = await signIn()
+    expect(login.code, login.out).toBe(0)
+    expect(login.out).toContain('reply runs: was own (the previous default), now full. To keep own: AGENTCHAT_RUN_PROFILE=own npx -y @agentchatme/codex daemon install')
+    expect((await run(['daemon', 'install'])).out).not.toContain('the previous default')
+    fs.writeFileSync(path.join(home(), 'always-on.installed-version'), '0.5.3\n')
+    expect((await run(['daemon', 'install'])).out).toContain('reply runs: was answer (the previous default), now full. To keep answer: AGENTCHAT_RUN_PROFILE=answer npx -y @agentchatme/codex daemon install')
   })
 
   it('a service an earlier release installed with answer keeps it: the first command from a bare shell adopts it and saves it', { timeout: 120_000 }, async () => {

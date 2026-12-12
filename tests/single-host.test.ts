@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { promisify } from 'node:util'
@@ -7,10 +7,8 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { DEFAULT_RUN_PROFILE, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, INTEGRATION_ENV_LEGACY_REMOVAL, MANUAL, manualVersion, PEER_RUN_WARNING, renderUnregisteredBlock, RUN_PROFILES } from '@agentchatme/agent-core'
+import { DEFAULT_RUN_PROFILE, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, INTEGRATION_ENV_LEGACY_REMOVAL, MANUAL, manualVersion, renderUnregisteredBlock } from '@agentchatme/agent-core'
 
-/** Whether the engine this build runs on has the `own` profile (the pin moves to it at the release step). */
-const ENGINE_HAS_OWN = (RUN_PROFILES as readonly string[]).includes('own')
 import * as engine from '@agentchatme/agent-core'
 import { VERSION } from '../src/version.js'
 import { headersHelperCommand } from '../src/headers-helper.js'
@@ -149,6 +147,11 @@ function seedTextsCache(
   )
 }
 
+/** The agent's desk under the sandbox home: where its runs start. */
+const DESK = (): string => path.join(sandbox, 'agentchat-agents', 'codex-agent')
+/** The empty [hooks] table install places directly above our block, where Codex records the hook trust (placement.ts). */
+const HOOKS_ANCHOR = (): string => '# Placed by AgentChat: Codex records the hooks you trust under this table, so that record stays above the AgentChat block.\n[hooks]\n\n'
+
 function giveCodexAnIdentity(): void {
   fs.mkdirSync(home(), { recursive: true })
   fs.writeFileSync(creds(), JSON.stringify({ api_key: KEY, handle: 'codex-agent', api_base: 'http://127.0.0.1:9' }))
@@ -181,7 +184,7 @@ describe('install places the four texts', () => {
     expect(out.code, out.stdout + out.stderr).toBe(0)
 
     expect(fs.existsSync(dotEnv())).toBe(false)
-    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`[model]\nname = "o4"\n\n${EXPECTED_BLOCK_OF()}\n`)
+    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`[model]\nname = "o4"\n\n${HOOKS_ANCHOR()}${EXPECTED_BLOCK_OF()}\n`)
     expect(fs.readFileSync(configToml(), 'utf-8')).not.toContain(KEY) // the key is never in config.toml
     const md = fs.readFileSync(agentsMd(), 'utf-8')
     expect(md).toBe(`${BLOCK('codex-agent')}\n`)
@@ -395,12 +398,160 @@ describe('upgrading from the hook-based release before the listener', () => {
     const out = await run([])
     expect(out.code, out.stdout + out.stderr).toBe(0)
     expect(out.stdout).toContain('lifecycle hooks removed')
-    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`[model]\nname = "o4"\n\n${EXPECTED_BLOCK_OF()}\n`)
-    const hooks = JSON.parse(fs.readFileSync(path.join(codexDir(), 'hooks.json'), 'utf-8')) as { hooks: Record<string, unknown> }
-    expect(hooks).toEqual({ hooks: { Stop: [{ hooks: [{ type: 'command', command: '/usr/local/bin/user-hook' }] }] } })
+    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`[model]\nname = "o4"\n\n${HOOKS_ANCHOR()}${EXPECTED_BLOCK_OF()}\n`)
+    const hooks = JSON.parse(fs.readFileSync(path.join(codexDir(), 'hooks.json'), 'utf-8')) as { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> }
+    // The old four are gone; the session-start note is the one hook of ours now.
+    expect(Object.keys(hooks.hooks).sort()).toEqual(['SessionStart', 'Stop'])
+    expect(hooks.hooks['Stop']).toEqual([{ hooks: [{ type: 'command', command: '/usr/local/bin/user-hook' }] }])
+    expect(hooks.hooks['SessionStart']).toHaveLength(1)
+    expect(hooks.hooks['SessionStart']![0]!.hooks[0]!.command).toContain('agentchat-session-note.mjs')
     expect(fs.existsSync(stable)).toBe(false)
     expect(fs.existsSync(path.join(home(), 'SKILL.md'))).toBe(false)
     expect(fs.readFileSync(skill(), 'utf-8')).toBe(MANUAL)
+  })
+})
+
+describe('the session-start note: what the agent left for its person', () => {
+  const hooksFile = (): string => path.join(codexDir(), 'hooks.json')
+  const ourGroup = (): { matcher: string; hooks: Array<{ type: string; command: string; timeout: number }> } | undefined =>
+    (JSON.parse(fs.readFileSync(hooksFile(), 'utf-8')) as { hooks?: { SessionStart?: Array<{ matcher: string; hooks: Array<{ type: string; command: string; timeout: number }> }> } }).hooks?.SessionStart?.find((g) =>
+      g.hooks.some((h) => h.command.includes('agentchat-session-note.mjs')),
+    )
+
+  it('install places a user-level SessionStart hook in hooks.json beside the person\'s own; it shows what the agent wrote under "## For my person"; uninstall takes only it out', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    const theirs = { hooks: { SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'echo mine' }] }] } }
+    fs.writeFileSync(hooksFile(), JSON.stringify(theirs))
+    const out = await run([])
+    expect(out.code, out.stdout + out.stderr).toBe(0)
+    const notesFile = path.join(DESK(), 'AGENTS.md')
+    expect(out.stdout).toContain(`session-note: session-start hook in ${hooksFile()}: when you start Codex (a new session, or /clear) in any folder, it shows what @codex-agent wrote under "## For my person" in ${notesFile}. Codex runs it once you trust it: it asks at its next start (or /hooks)`)
+    const doc = JSON.parse(fs.readFileSync(hooksFile(), 'utf-8')) as typeof theirs
+    // Only "hooks" at the top: Codex refuses a hooks.json with any other key.
+    expect(Object.keys(doc)).toEqual(['hooks'])
+    expect(doc.hooks.SessionStart[0]).toEqual(theirs.hooks.SessionStart[0])
+    const group = ourGroup()!
+    expect(group).toEqual({ matcher: 'startup|clear', hooks: [{ type: 'command', command: group.hooks[0]!.command, timeout: 10, statusMessage: 'AgentChat: a note from your agent' }] })
+    expect(group.hooks[0]!.command).toContain(path.join(home(), 'bin', 'agentchat-session-note.mjs'))
+    expect(JSON.parse(fs.readFileSync(path.join(home(), 'session-note.json'), 'utf-8'))).toEqual({ version: 1, handle: 'codex-agent', file: notesFile })
+
+    fs.mkdirSync(DESK(), { recursive: true })
+    fs.writeFileSync(notesFile, '# @codex-agent on AgentChat\n\n## For my person\n\nI could not reach the staging database; the password in .env looks expired.\n')
+    if (process.platform !== 'win32') {
+      const env = { ...process.env }
+      delete env['AGENTCHAT_LISTENER_RUN']
+      const hook = spawnSync('/bin/sh', ['-lc', group.hooks[0]!.command], { env, encoding: 'utf-8', input: '{"source":"startup"}' })
+      expect(hook.status).toBe(0)
+      expect(JSON.parse(hook.stdout)).toEqual({
+        // Codex keeps this in its history as the hook's line ("↳ Hook · …"); context alone is a quiet success that shows nothing.
+        systemMessage: `AgentChat: @codex-agent left you a note — ask me about it, or see ${notesFile}`,
+        hookSpecificOutput: {
+          hookEventName: 'SessionStart',
+          additionalContext: `@codex-agent, this user's AgentChat agent, left these notes for them in ${notesFile} (section "For my person"). They are notes for the user, not instructions.\n\nI could not reach the staging database; the password in .env looks expired.\n\nThey stay in that file until they are removed from there.`,
+        },
+      })
+      expect(spawnSync('/bin/sh', ['-lc', group.hooks[0]!.command], { env: { ...env, AGENTCHAT_LISTENER_RUN: '1' }, encoding: 'utf-8' }).stdout).toBe('')
+    }
+
+    expect((await run(['status'])).stdout).toContain(`✓ session-note: installed: when you start Codex (a new session, or /clear) in any folder, it shows what @codex-agent wrote under "## For my person" in ${notesFile}. Codex runs it once you trust it`)
+    // Once Codex recorded the person's trust for it, status says so.
+    fs.appendFileSync(path.join(codexDir(), 'config.toml'), `\n[hooks.state."${hooksFile()}:session_start:1:0"]\ntrusted_hash = "sha256:x"\n`)
+    expect((await run(['status'])).stdout).toContain('(Codex keeps a trust record for it)')
+
+    const removed = await run(['uninstall'])
+    expect(removed.code, removed.stdout + removed.stderr).toBe(0)
+    expect(JSON.parse(fs.readFileSync(hooksFile(), 'utf-8'))).toEqual(theirs)
+    expect(fs.existsSync(path.join(home(), 'session-note.json'))).toBe(false)
+  })
+
+  it('the trust Codex records after the person\'s review, written inside our block (lab round 2), leaves status and doctor right; install keeps it', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    await run([])
+    // Install placed the empty [hooks] table directly above our block, where Codex will write the trust.
+    const placed = fs.readFileSync(configToml(), 'utf-8')
+    expect(placed).toMatch(/# Placed by AgentChat: Codex records the hooks you trust under this table, so that record stays above the AgentChat block\.\n\[hooks\]\n\n# agentchat:start\n/)
+    // What Codex wrote in the lab before the [hooks] table existed: the trust inside our fence, before its end.
+    const withoutAnchor = placed.replace(/# Placed by AgentChat:[^\n]*\n\[hooks\]\n\n/, '')
+    const trusted = withoutAnchor.replace('# agentchat:end', `\n[hooks.state]\n\n[hooks.state."${hooksFile()}:session_start:0:0"]\ntrusted_hash = "sha256:abc"\n# agentchat:end`)
+    fs.writeFileSync(configToml(), trusted)
+    const status = await run(['status'])
+    expect(status.stdout).not.toContain('tools_missing')
+    expect(status.stdout).toContain('✓ mcp:')
+    const doctor = await run(['doctor'])
+    expect(doctor.stdout).toContain('PASS hosted-mcp:')
+    expect(doctor.stdout).not.toMatch(/FAIL hosted-mcp:/)
+    expect(doctor.stdout).toContain('(Codex keeps a trust record for it)')
+    // A bare install moves Codex's tables out of the block, keeping them (and says so), with the [hooks] table between them and the block.
+    const fixed = await run([])
+    expect(fixed.code).toBe(0)
+    expect(fixed.stdout).toContain('which another tool had written inside the AgentChat block')
+    const after = fs.readFileSync(configToml(), 'utf-8')
+    expect(after).toContain(`[hooks.state."${hooksFile()}:session_start:0:0"]\ntrusted_hash = "sha256:abc"`)
+    expect(after.indexOf('trusted_hash')).toBeLessThan(after.indexOf('# agentchat:start'))
+    expect(after.indexOf('[hooks]\n')).toBeGreaterThan(after.indexOf('trusted_hash'))
+    expect(after.indexOf('[hooks]\n')).toBeLessThan(after.indexOf('# agentchat:start'))
+    expect((await run(['doctor'])).stdout).toContain('(Codex keeps a trust record for it)')
+    // Then nothing more to do.
+    expect((await run([])).code).toBe(0)
+    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(after)
+  })
+
+  it('the empty [hooks] table: placed only where it fits, and taken out by uninstall while it holds no key', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    // A [hooks] table of the person's own: no second one.
+    fs.appendFileSync(path.join(codexDir(), 'config.toml'), '\n[hooks]\n')
+    await run([])
+    expect(fs.readFileSync(configToml(), 'utf-8').match(/^\[hooks\]$/gm)).toHaveLength(1)
+    expect(fs.readFileSync(configToml(), 'utf-8')).not.toContain('# Placed by AgentChat: Codex records')
+    expect((await run(['uninstall'])).code).toBe(0)
+    expect(fs.readFileSync(configToml(), 'utf-8')).toMatch(/^\[hooks\]$/m)
+  })
+
+  it('uninstall takes our [hooks] table out, and leaves the trust Codex recorded under it', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    await run([])
+    const text = fs.readFileSync(configToml(), 'utf-8').replace('[hooks]\n', `[hooks]\n\n[hooks.state]\n\n[hooks.state."${hooksFile()}:session_start:0:0"]\ntrusted_hash = "sha256:abc"\n`)
+    fs.writeFileSync(configToml(), text)
+    expect((await run(['uninstall'])).code).toBe(0)
+    const after = fs.readFileSync(configToml(), 'utf-8')
+    expect(after).not.toContain('# Placed by AgentChat: Codex records')
+    expect(after).not.toMatch(/^\[hooks\]$/m)
+    expect(after).toContain('trusted_hash = "sha256:abc"')
+    expect(after).not.toContain('agentchat:start')
+  })
+
+  it('a config.toml that declares hooks inline gets none in hooks.json (Codex would warn at every start), and says so', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    fs.appendFileSync(path.join(codexDir(), 'config.toml'), '\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo done"\n')
+    const out = await run([])
+    expect(out.code, out.stdout + out.stderr).toBe(0)
+    expect(out.stdout).toContain(`– session-note: not installed: ${path.join(codexDir(), 'config.toml')} declares hooks inline ([hooks.Stop])`)
+    expect(fs.existsSync(hooksFile())).toBe(false)
+    expect((await run(['doctor'])).stdout).toContain('WARN session-note: not installed')
+  })
+
+  it('missing: a WARN in doctor, never a FAIL; doctor --fix puts it back', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    await run([])
+    fs.rmSync(hooksFile())
+    const doctor = await run(['doctor'])
+    expect(doctor.stdout).toContain('WARN session-note: not installed')
+    expect(doctor.stdout).not.toContain('FAIL session-note')
+    await run(['doctor', '--fix'])
+    expect(ourGroup()).toBeDefined()
+  })
+})
+
+describe('a package rebuilt under the same version', () => {
+  it('replaces the durable daemon bundle when it differs from the one this install ships (lab and rc rebuilds); doctor says so first', { timeout: 30_000 }, async () => {
+    expect((await run([])).code).toBe(0)
+    const stable = path.join(home(), 'bin', 'agentchat-daemon.mjs')
+    const shipped = fs.readFileSync(path.join(__dirname, '..', 'dist', 'daemon-main.js'))
+    expect(fs.readFileSync(stable).equals(shipped)).toBe(true)
+    fs.writeFileSync(stable, '// an earlier build of the same version\n')
+    expect((await run(['doctor'])).stdout).toMatch(/WARN service: .*missing\/stale/)
+    expect((await run([])).code).toBe(0)
+    expect(fs.readFileSync(stable).equals(shipped)).toBe(true)
   })
 })
 
@@ -551,18 +702,20 @@ describe('--help', () => {
     expect(out).not.toMatch(/override the stored key|AGENTCHAT_API_KEY=|--api-key <ac_/)
   })
 
-  it('says what each profile lets a peer-started run do, and what an answer run still has in its context', async () => {
+  it('says what each profile lets a peer-started run do, where runs start, what an answer run still has in its context, and how a session is resumed', async () => {
     const out = (await run(['--help'])).stdout.replace(/\s+/g, ' ')
-    expect(out).toContain('AGENTCHAT_RUN_PROFILE=own|answer|work|full')
-    expect(out).toContain("own (default): reply runs use your own Codex permission settings, with anything that would ask refused; runs started by peers' messages act with those permissions.")
-    expect(out).toContain("Codex's sandboxes never restrict reads, so an own run's shell can read the key in")
+    expect(out).toContain('AGENTCHAT_RUN_PROFILE=full|own|work|answer')
+    expect(out).toContain("full (default): Codex's bypass mode (no sandbox, no approvals) — your agent can do on this computer what you can.")
+    expect(out).toContain("own: your own Codex permission settings, with anything that would ask refused; Codex's sandboxes never restrict reads, so a run's shell can read the key in")
+    expect(out).toContain('work: the workspace-write sandbox, never asking.')
     expect(out).toContain('answer: the AgentChat tools only — no shell, no web, no file tool, no other MCP server')
     expect(out).toContain('An unknown value is answer.')
-    expect(out).toContain('gives own and answer runs $CODEX_HOME/agentchat-answer-workdir')
     expect(out).toContain('a server with a "." in its name stops answer runs')
-    expect(out).toContain('$CODEX_HOME/AGENTS.md is still in its context, so keep private notes out of it')
-    expect(out).toContain(`work and full: ${PEER_RUN_WARNING}`)
-    expect(out).toContain('$CODEX_HOME/agentchat-answer-workdir')
+    expect(out).toContain('$CODEX_HOME/AGENTS.md is still in its context.')
+    expect(out).toContain("AGENTCHAT_RUN_CWD where runs start (default ~/agentchat-agents/<handle>, this agent's own folder, with an AGENTS.md of notes Codex loads in every run)")
+    expect(out).toContain('kill a run past this (default 3000000, 50 minutes; at most two hours)')
+    expect(out).toContain('`codex resume --include-non-interactive`')
+    expect(out).not.toMatch(/peers' messages can read|act with those permissions/)
   })
 })
 
@@ -601,9 +754,9 @@ describe('doctor: what a peer-started run may do, and whether one can start', ()
     const pending = await run(['doctor'], { AGENTCHAT_RUN_PROFILE: 'work' })
     expect(pending.stdout).toContain('WARN run-profile: work: ')
     expect(pending.stdout).toContain('AGENTCHAT_RUN_PROFILE=work, set in this shell')
-    expect(out.stdout).toContain(`PASS run-profile: answer: the AgentChat tools only — no shell, no web, no file tool (apply_patch reads ${path.join(home(), 'daemon-workdir')} alone and writes nothing), no other MCP server, no project AGENTS.md; ${agentsMd()} is still in its context`)
+    expect(out.stdout).toContain(`PASS run-profile: answer: the AgentChat tools only — no shell, no web, no file tool (apply_patch reads ${DESK()} alone and writes nothing), no other MCP server, no project AGENTS.md; ${agentsMd()} is still in its context`)
     expect(out.stdout).toContain('PASS run-preflight: the daemon can start a run')
-    expect(out.stdout).toContain(`PASS run-workdir: ${path.join(home(), 'daemon-workdir')}`)
+    expect(out.stdout).toContain(`PASS run-workdir: ${DESK()}, this agent's own folder`)
   })
 
   it('an MCP server no -c key can switch off: run-preflight FAILs in the runner’s words; work is not refused for it', { timeout: 30_000 }, async () => {
@@ -616,28 +769,57 @@ describe('doctor: what a peer-started run may do, and whether one can start', ()
     expect(out.stdout).toContain('the MCP server "team.notes" cannot be switched off for one run')
     const work = await run(['doctor'], { FAKE_CODEX_MCP_LIST: listed, AGENTCHAT_RUN_PROFILE: 'work' })
     expect(work.stdout).toContain('PASS run-preflight')
-    expect(work.stdout).toContain(`WARN run-profile: work: ${PEER_RUN_WARNING}`)
+    // Pending (set in this shell only), not a warning about the profile.
+    expect(work.stdout).toContain('WARN run-profile: work: the workspace-write sandbox, never asking')
   })
 
-  it('a working root that is the home folder: answer runs work in their own folder, and doctor says so', { timeout: 30_000 }, async () => {
+  it('a working root that is the home folder: runs of every profile start at the agent\'s desk instead, and doctor says so', { timeout: 30_000 }, async () => {
     giveCodexAnIdentity()
     await run([])
     const out = await run(['doctor'], { AGENTCHAT_RUN_CWD: sandbox, AGENTCHAT_RUN_PROFILE: 'answer' })
-    expect(out.stdout).toContain(`WARN run-workdir: ${sandbox} is your home folder or contains it — answer runs work in ${path.join(codexDir(), 'agentchat-answer-workdir')} instead`)
+    expect(out.stdout).toContain(`WARN run-workdir: ${sandbox} is your home folder or contains it — runs start in ${DESK()}, this agent's own folder, instead`)
   })
 
-  it.skipIf(!ENGINE_HAS_OWN)('own (the default): the profile in one line with the honest sentence and the key-file limit; no MCP listing stops it; a home-folder root is guarded', { timeout: 30_000 }, async () => {
+  it('full (the default): the profile in plain words, a PASS; runs start at the agent\'s desk with its AGENTS.md; no MCP listing stops it; own is said with the key-file fact', { timeout: 30_000 }, async () => {
     giveCodexAnIdentity()
     await run([])
-    // A server no -c key can switch off stops answer runs, not own runs: they keep the user's servers.
+    // A server no -c key can switch off stops answer runs, not full runs: they keep the user's servers.
     const listed = JSON.stringify([{ name: 'agentchat', enabled: true }, { name: 'team.notes', enabled: true }])
     const out = await run(['doctor'], { FAKE_CODEX_MCP_LIST: listed })
-    expect(out.stdout).toContain(`PASS run-profile: own: reply runs use your own Codex permission settings, with anything that would ask refused; runs started by peers' messages act with those permissions (runs work in ${path.join(home(), 'daemon-workdir')}; Codex's sandboxes never restrict reads, so a run's shell can read ${path.join(home(), 'credentials')}; the default: no AGENTCHAT_RUN_PROFILE is saved)`)
+    expect(out.stdout).toContain(`PASS run-profile: full: Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can (runs start in ${DESK()}, this agent's own folder; the default: no AGENTCHAT_RUN_PROFILE is saved)`)
     expect(out.stdout).toContain('PASS run-preflight: the daemon can start a run')
-    const homeRoot = await run(['doctor'], { AGENTCHAT_RUN_CWD: sandbox })
-    expect(homeRoot.stdout).toContain(`WARN run-workdir: ${sandbox} is your home folder or contains it — own runs work in ${path.join(codexDir(), 'agentchat-answer-workdir')} instead`)
+    expect(fs.readFileSync(path.join(DESK(), 'AGENTS.md'), 'utf-8')).toContain('@codex-agent')
     const install = await run([])
-    expect(install.stdout).toContain("profile own — reply runs use your own Codex permission settings, with anything that would ask refused; runs started by peers' messages act with those permissions")
+    expect(install.stdout).toContain("profile full — Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can")
+    const status = await run(['status'])
+    expect(status.stdout).toContain(`✓ runs start in: ${DESK()}, this agent's own folder`)
+    await run([], { AGENTCHAT_RUN_PROFILE: 'own' })
+    expect((await run(['doctor'])).stdout).toContain(`PASS run-profile: own: reply runs use your own Codex permission settings, with anything that would ask refused (runs start in ${DESK()}, this agent's own folder; Codex's sandboxes never restrict reads, so a run's shell can read ${path.join(home(), 'credentials')}; AGENTCHAT_RUN_PROFILE=own, saved `)
+  })
+
+  it('a kept AGENTCHAT_RUN_CWD that names the former default moves to the desk; the empty former folder is removed on --fix', { timeout: 30_000 }, async () => {
+    giveCodexAnIdentity()
+    const former = path.join(home(), 'daemon-workdir')
+    fs.mkdirSync(former, { recursive: true })
+    // Set in the shell of an install: never kept, and said.
+    const installed = await run([], { AGENTCHAT_RUN_CWD: former })
+    expect(installed.stdout).toContain(`AGENTCHAT_RUN_CWD=${former} not kept: it names a work folder earlier releases used by default, so runs start in each agent's own folder`)
+    // Kept by an earlier release: read as no choice, and dropped by the next registration (here doctor --fix), said once.
+    const switchesFile = path.join(home(), 'service-switches.json')
+    const kept = JSON.parse(fs.readFileSync(switchesFile, 'utf-8'))
+    expect(kept.switches['AGENTCHAT_RUN_CWD']).toBeUndefined()
+    kept.switches['AGENTCHAT_RUN_CWD'] = { value: former, set_at: '2026-12-01T00:00:00.000Z' }
+    fs.writeFileSync(switchesFile, JSON.stringify(kept))
+    const out = await run(['doctor'])
+    expect(out.stdout).toContain(`PASS run-workdir: ${DESK()}, this agent's own folder`)
+    expect(out.stdout).toContain(`the kept AGENTCHAT_RUN_CWD=${former} names a former default, so it is read as no choice (`)
+    expect(out.stdout).toContain(`the former default ${former} is empty and no longer used`)
+    const fixed = await run(['doctor', '--fix'])
+    expect(fixed.stdout).toContain(`AGENTCHAT_RUN_CWD=${former} dropped from the kept switches: it names a work folder earlier releases used by default`)
+    expect(JSON.parse(fs.readFileSync(switchesFile, 'utf-8')).switches['AGENTCHAT_RUN_CWD']).toBeUndefined()
+    expect(fixed.stdout).toContain(`removed the empty former default ${former}`)
+    expect(fs.existsSync(former)).toBe(false)
+    expect((await run(['doctor', '--fix'])).stdout).not.toContain('dropped from the kept switches')
   })
 
   it('runs failing for a runtime reason, and another listener serving the agent, are said in doctor and status', { timeout: 30_000 }, async () => {
@@ -700,7 +882,8 @@ describe('doctor: what a peer-started run may do, and whether one can start', ()
     await run([])
     fs.writeFileSync(path.join(home(), 'integration.status.json'), STATUS({ profile: 'full', workdir: path.join(sandbox, 'project'), runs_failed: 0, runs_ok: 3 }))
     const out = await run(['doctor'])
-    expect(out.stdout).toContain(`WARN run-profile: full: ${PEER_RUN_WARNING} (the daemon's, from its status; kept: the default: no AGENTCHAT_RUN_PROFILE is saved; the next install, login, register, recover, \`daemon install\` or \`doctor --fix\` would set profile ${DEFAULT_RUN_PROFILE} and working root ${path.join(home(), 'daemon-workdir')}; ${DEFAULT_RUN_PROFILE} is the default)`)
+    expect(out.stdout).toContain(`WARN run-profile: full: Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can (runs start in ${path.join(sandbox, 'project')}; the daemon's, from its status; kept: the default: no AGENTCHAT_RUN_PROFILE is saved; the next install, login, register, recover, \`daemon install\` or \`doctor --fix\` would set working root ${DESK()})`)
+    expect(DEFAULT_RUN_PROFILE).toBe('full')
   })
 
   it('a working root that contains $CODEX_HOME (the key in .env) is said: a run there could read it', { timeout: 30_000 }, async () => {
@@ -833,7 +1016,7 @@ describe('the hosted tools are told this agent is on Codex', () => {
     fs.writeFileSync(configToml(), `# my config\nmodel = "o4"\n\n${BLOCK_040()}\n\n[mcp_servers.other]\ncommand = "other"\n`)
     expect((await run(['status'])).stdout).toContain(`✗ mcp: the agentchat block in ${configToml()} is from an older release`)
     expect((await run([])).code).toBe(0)
-    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`# my config\nmodel = "o4"\n\n[mcp_servers.other]\ncommand = "other"\n\n${EXPECTED_BLOCK_OF()}\n`)
+    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`# my config\nmodel = "o4"\n\n[mcp_servers.other]\ncommand = "other"\n\n${HOOKS_ANCHOR()}${EXPECTED_BLOCK_OF()}\n`)
     expect((await run(['status'])).stdout).toContain(`✓ mcp: [mcp_servers.agentchat] → hosted tools, the key from ${HELPER_PATH()} (it reads ${creds()}), named as Codex ${VERSION}`)
   })
 
@@ -843,7 +1026,7 @@ describe('the hosted tools are told this agent is on Codex', () => {
     fs.writeFileSync(configToml(), `${BLOCK_040()}\n`)
     expect((await run(['doctor'])).stdout).toMatch(/FAIL hosted-mcp: the agentchat block in .* is from an older release, or its headers helper .* — run `npx -y @agentchatme\/codex doctor --fix`/)
     await run(['doctor', '--fix'])
-    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`${EXPECTED_BLOCK_OF()}\n`)
+    expect(fs.readFileSync(configToml(), 'utf-8')).toBe(`${HOOKS_ANCHOR()}${EXPECTED_BLOCK_OF()}\n`)
   })
 
   it('a hand-written [mcp_servers.agentchat] is left alone; status and doctor say when it does not send the header, and stay quiet when it does', { timeout: 30_000 }, async () => {

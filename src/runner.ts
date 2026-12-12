@@ -1,5 +1,6 @@
-import { manualPointer, PEER_RUN_WARNING, type ManualPointer, type RunProfile, type RunPreflight, type RunPreflightOptions } from '@agentchatme/agent-core'
-import { CodexRunner as PresetCodexRunner, type CodexRunnerOptions } from '@agentchatme/agent-core/presets'
+import * as path from 'node:path'
+import { agentDesk, manualPointer, sessionNoteFileShown, type AgentDesk, type ManualPointer, type RunProfile, type RunPreflight, type RunPreflightOptions } from '@agentchatme/agent-core'
+import { CodexRunner as PresetCodexRunner, describeCodexProfile, type CodexRunnerOptions } from '@agentchatme/agent-core/presets'
 import { API_KEY_ENV, MCP_SERVER_NAME } from './host.js'
 import { headersHelperCommand, headersHelperPathFor, writeHeadersHelper } from './headers-helper.js'
 
@@ -24,12 +25,18 @@ import { headersHelperCommand, headersHelperPathFor, writeHeadersHelper } from '
 // home's): another config layer cannot point the agentchat server, or the
 // key, elsewhere.
 //
-// An `own` run (the default: the agent itself) runs under the user's own
-// config.toml — sandbox, approvals, tools, MCP servers, instructions — with
-// nothing of ours but the run's shape and the two pins above; `codex exec`
-// answers every approval with "never" itself. Its environment carries no key,
-// but Codex's sandboxes never restrict reads, so its shell can read
-// `credentials` in the identity home, as in `work` and `full`.
+// A `full` run (the default) is Codex's bypass mode: no sandbox, no
+// approvals, the user's config.toml for everything else. An `own` run runs
+// under the user's own config.toml — sandbox, approvals, tools, MCP servers,
+// instructions — with nothing of ours but the run's shape and the two pins
+// above; `codex exec` answers every approval with "never" itself. No run's
+// environment carries a key, but a shell can read `credentials` in the
+// identity home (Codex's sandboxes never restrict reads).
+//
+// Every run starts at the agent's desk, `~/agentchat-agents/<handle>` (or the
+// folder AGENTCHAT_RUN_CWD names), with its `AGENTS.md` notes written there on
+// first use (agent-core's preset), and keeps its session like any of the
+// user's.
 //
 // An `answer` run (the lock, an explicit opt-in) has the AgentChat tools and
 // nothing else: no shell, no web, no local-file tool, and every other MCP
@@ -44,6 +51,18 @@ export { codexIsLoggedIn, inspectCodexRuntime } from '@agentchatme/agent-core/pr
 export interface IntegrationRunnerOptions extends Omit<CodexRunnerOptions, 'apiKey' | 'keyEnv' | 'mcp'> {
   /** The identity home: the headers helper reads the key from its `credentials` when a run connects. */
   readonly identityHome: string
+  /** The agent's handle: it names the agent's desk (`agentDesk`). */
+  readonly handle?: string
+}
+
+/** The agent's desk for `handle`, or none (no handle, or a value that is not one). */
+export function deskOf(handle: string | null | undefined): AgentDesk | undefined {
+  if (handle === undefined || handle === null) return undefined
+  try {
+    return agentDesk(handle)
+  } catch {
+    return undefined
+  }
 }
 
 /** The preset's runner, authenticated by this integration's identity home through the headers helper; no key in the run's environment. */
@@ -52,8 +71,18 @@ export class CodexRunner extends PresetCodexRunner {
   private readonly helper: string | null
 
   constructor(options: IntegrationRunnerOptions) {
-    const { identityHome, ...rest } = options
-    super({ ...rest, apiKey: () => null, keyEnv: API_KEY_ENV })
+    const { identityHome, handle, ...rest } = options
+    const desk = rest.desk ?? deskOf(handle)
+    // This integration places the session-start note: the desk's notes say so (`sessionNote`), and while
+    // its hook is in place in hooks.json each run's prompt says where the run's words reach the person.
+    super({
+      ...rest,
+      ...(desk !== undefined ? { desk } : {}),
+      sessionNote: true,
+      sessionNoteFile: () => sessionNoteFileShown(path.join(rest.codexHome, 'hooks.json'), identityHome, handle),
+      apiKey: () => null,
+      keyEnv: API_KEY_ENV,
+    })
     this.identityHome = identityHome
     this.helper = headersHelperCommand(headersHelperPathFor(identityHome))
   }
@@ -88,7 +117,7 @@ export class CodexRunner extends PresetCodexRunner {
  * The line a run prompt ends with: where the manual is (the `agentchat`
  * skill). An `answer` run cannot open it — it has no file tool and no web — so
  * its prompt ends with the served instruction alone: the hosted tools and the
- * served texts are everything it has. `own`, `work` and `full` runs read files
+ * served texts are everything it has. `full`, `own` and `work` runs read files
  * (Codex's sandboxes never restrict reads) and get the pointer. The manual's
  * address in it is the one the served texts announce: the daemon calls this
  * with it for each run.
@@ -99,29 +128,19 @@ export function runPointer(profile: RunProfile, skill: string): ManualPointer {
 
 /**
  * What `own` does, in one line: the engine's `ownProfileLine('Codex')`
- * (tests/runner.test.ts holds the two equal once the engine has it).
+ * (tests/runner.test.ts holds the two equal).
  */
 export const OWN_PROFILE_LINE = 'reply runs use your own Codex permission settings, with anything that would ask refused'
 
-/** The honest sentence after it: the engine's `OWN_RUN_WARNING` (held equal the same way). */
-export const OWN_PROFILE_WARNING = "runs started by peers' messages act with those permissions"
-
 /**
- * What a run of `profile` may do, in Codex's terms, for install,
- * `daemon install`, `doctor` and the help. A value that is not a profile is
- * described as `answer`, which is what the engine makes of it.
+ * What a run of `profile` may do, in Codex's terms and plain words, for
+ * install, `daemon install`, `status`, `doctor` and the help: the engine's
+ * `describeCodexProfile`, the same words the daemon's runner writes into its
+ * status (`profile:`). A value that is not a profile is described as
+ * `answer`, which is what the engine makes of it.
  */
 export function profileSummary(profile: string): string {
-  switch (profile) {
-    case 'own':
-      return `${OWN_PROFILE_LINE}; ${OWN_PROFILE_WARNING}`
-    case 'work':
-      return `the workspace-write sandbox, never asking; ${PEER_RUN_WARNING}`
-    case 'full':
-      return `Codex's bypass mode (no sandbox, no approvals); ${PEER_RUN_WARNING}`
-    default:
-      return 'the AgentChat tools only — no shell, no web, no file tool, no other MCP server'
-  }
+  return describeCodexProfile(profile)
 }
 
 /** ` — <what the profile does>` after a profile name (`profileSummary`). */
@@ -129,7 +148,3 @@ export function profileNote(profile: string): string {
   return ` — ${profileSummary(profile)}`
 }
 
-/** Whether a run of `profile` never has the home folder or above it as its working root (the engine's fallback folder instead): `own` and `answer`. */
-export function guardsHomeWorkdir(profile: string): boolean {
-  return profile === 'own' || profile === 'answer'
-}

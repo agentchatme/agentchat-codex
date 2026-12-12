@@ -4,10 +4,8 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { DEFAULT_RUN_PROFILE, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, INTEGRATION_ENV_LEGACY_REMOVAL, RUN_PROFILES } from '@agentchatme/agent-core'
+import { DEFAULT_RUN_PROFILE, INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, INTEGRATION_ENV_LEGACY_REMOVAL } from '@agentchatme/agent-core'
 
-/** Whether the engine this build runs on has the `own` profile (the pin moves to it at the release step). */
-const ENGINE_HAS_OWN = (RUN_PROFILES as readonly string[]).includes('own')
 import { installFakeCodex, type FakeCodex } from './helpers/fake-codex.js'
 
 // ─── The service runs something that can actually serve ─────────────────────
@@ -166,18 +164,24 @@ describe('the shipped daemon’s answer runner', () => {
     expect(out).not.toMatch(/integration up as/)
   }, 30_000)
 
-  it.skipIf(!ENGINE_HAS_OWN)('with no profile set, the shipped daemon serves own: no MCP listing, and its status names the profile and the runtime', async () => {
+  it('with no profile set, the shipped daemon serves full at the agent’s desk: no MCP listing, the desk’s AGENTS.md, the empty former default gone, and its status names the profile, the runtime and the desk', async () => {
     const home = path.join(sandbox, '.codex', 'agentchat')
-    signIn(home, 'codex-own-ok')
+    signIn(home, 'codex-full-ok')
+    const former = path.join(home, 'daemon-workdir')
+    fs.mkdirSync(former, { recursive: true })
     const lists = path.join(sandbox, 'own-lists.jsonl')
-    // A server no -c key can address stops answer runs only: an own run keeps the user's servers.
+    // A server no -c key can address stops answer runs only: a full run keeps the user's servers.
     const { out, alive } = await runFor(DAEMON, ['--home', home], 6000, { FAKE_CODEX_MCP_LIST_RECORD: lists, FAKE_CODEX_MCP_LIST: JSON.stringify([{ name: 'agentchat', enabled: true }, { name: 'my.notes', enabled: true }]) })
     expect(alive, out).toBe(true)
-    expect(out).toMatch(/integration up as @codex-own-ok via codex \(codex [^)]+\), profile own/)
+    expect(out).toMatch(/integration up as @codex-full-ok via codex \(codex [^)]+\), profile full/)
     expect(fs.existsSync(lists)).toBe(false)
-    const status = JSON.parse(fs.readFileSync(path.join(home, 'integration.status.json'), 'utf-8')) as { profile: string; runtime_label?: string }
-    expect(status.profile).toBe('own')
+    const desk = path.join(sandbox, 'agentchat-agents', 'codex-full-ok')
+    expect(fs.readdirSync(desk)).toEqual(['AGENTS.md'])
+    expect(fs.existsSync(former)).toBe(false)
+    const status = JSON.parse(fs.readFileSync(path.join(home, 'integration.status.json'), 'utf-8')) as { profile: string; runtime_label?: string; workdir?: string }
+    expect(status.profile).toBe('full')
     expect(status.runtime_label).toBe('Codex')
+    expect(status.workdir).toBe(desk)
   }, 30_000)
 })
 
@@ -448,7 +452,8 @@ describe.skipIf(!serviceOs)('the service label follows CODEX_HOME', () => {
     expect((await run(CLI, [])).code).toBe(0)
     expect((await run(CLI, ['doctor', '--fix'])).out).toContain('disabled by the user')
     expect(fs.existsSync(definition)).toBe(false)
-  })
+    // Seven CLI runs: about 3 s alone, past vitest's 5 s default under a full parallel run.
+  }, 30_000)
 
   it('installing a relocated CODEX_HOME retires its own pre-upgrade plain-label service, never another config’s', async () => {
     const codexHome = path.join(sandbox, 'relocated-codex')

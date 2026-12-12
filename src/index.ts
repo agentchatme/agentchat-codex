@@ -18,7 +18,6 @@ import {
   readIntegrationStatus,
   reportListenerStopped,
   resolveRunProfile,
-  PEER_RUN_WARNING,
   serviceStatus,
   clearInstallId,
   describeRunProfileOrigin,
@@ -28,7 +27,7 @@ import {
 import { CLIENT, codexHome, identityHome, invocation, serviceLabel, LABEL } from './host.js'
 import { formatPlacement, placeAll, placementProblemOf, removePlacement } from './placement.js'
 import { confirmSetup, currentServedPlacement, listenerEnsureOf, reportSetup, runRegister, runLogin, runRecover, runStatus, runLogout, runDoctor, runNotNow } from './identity.js'
-import { inspectCodexRuntime, OWN_PROFILE_LINE, OWN_PROFILE_WARNING, profileNote, profileSummary } from './runner.js'
+import { inspectCodexRuntime, profileNote, profileSummary } from './runner.js'
 import { ensureListenerService, keptSwitches, removeListenerService, stableDaemonPath } from './service.js'
 import { VERSION } from './version.js'
 import { homeIdentity } from './home-identity.js'
@@ -59,24 +58,28 @@ two of you can DM each other — and it has its own front door:
 Switches: set one in the shell that runs install, login, register, recover, \`daemon install\` or
 \`doctor --fix\`, and it is written into the service and kept (${SERVICE_SWITCHES_FILE} in the identity home):
 a later command from a shell that does not set it keeps it. Back to the default: set the default's value
-(AGENTCHAT_RUN_PROFILE=own). \`status\` and \`doctor\` say each one's value and where it came from.
-  AGENTCHAT_RUN_PROFILE=own|answer|work|full
-                                           what a headless run may do. own (default): ${OWN_PROFILE_LINE};
-                                           ${OWN_PROFILE_WARNING}. Codex's sandboxes never restrict reads, so an own
-                                           run's shell can read the key in ${identityHome()}/credentials.
+(AGENTCHAT_RUN_PROFILE=full). \`status\` and \`doctor\` say each one's value and where it came from.
+  AGENTCHAT_RUN_PROFILE=full|own|work|answer
+                                           what a headless run may do. full (default): Codex's bypass mode (no sandbox,
+                                           no approvals) — your agent can do on this computer what you can.
+                                           own: your own Codex permission settings, with anything that would ask refused;
+                                           Codex's sandboxes never restrict reads, so a run's shell can read the key in
+                                           ${identityHome()}/credentials. work: the workspace-write sandbox, never asking.
                                            answer: the AgentChat tools only — no shell, no web, no file tool, no other MCP
                                            server (each run lists them with \`codex mcp list\`; a server with a "." in its
-                                           name stops answer runs); $CODEX_HOME/AGENTS.md is still in its context, so keep
-                                           private notes out of it. An unknown value is answer.
-                                           work and full: ${PEER_RUN_WARNING}
+                                           name stops answer runs); $CODEX_HOME/AGENTS.md is still in its context.
+                                           An unknown value is answer.
   ${INTEGRATION_ENV}=off                hold no socket, start no run; tools + manual stay
                                            (${INTEGRATION_ENV_LEGACY}=off, the previous name, is still read; its removal is scheduled for ${INTEGRATION_ENV_LEGACY_REMOVAL};
                                            ${INTEGRATION_ENV} wins when both are set)
-  AGENTCHAT_RUN_BUDGET_MS                  kill a run past this (default 600000)
-  AGENTCHAT_RUN_CWD                        the run's working root (default $CODEX_HOME/agentchat/daemon-workdir); one that
-                                           is your home folder or contains it gives own and answer runs
-                                           $CODEX_HOME/agentchat-answer-workdir
+  AGENTCHAT_RUN_BUDGET_MS                  kill a run past this (default 3000000, 50 minutes; at most two hours)
+  AGENTCHAT_RUN_CWD                        where runs start (default ~/agentchat-agents/<handle>, this agent's own folder,
+                                           with an AGENTS.md of notes Codex loads in every run); one that is your home
+                                           folder or contains it gives runs the agent's own folder instead
   AGENTCHAT_API_BASE                       override the server
+
+Runs keep their sessions as yours do ($CODEX_HOME/sessions): \`codex resume --include-non-interactive\`, run in
+the agent's folder, lists them.
 
 The key is in ${identityHome()}/credentials only; Codex gets it on each connection from
 ${identityHome()}/bin/mcp-headers.mjs. An exported AGENTCHAT_API_KEY never replaces it:
@@ -213,6 +216,7 @@ async function runInstall(): Promise<number> {
         : ensured.outcome === 'installed' || ensured.outcome === 'current'
           ? [
               `  ✓ service: integration daemon registered (${ensured.detail ?? serviceLabel()}); profile ${profile}${profileNote(profile)} (${describeRunProfileOrigin(switches)})${off !== null ? `; ${off}=off — holding no socket` : ''}`,
+              ...(ensured.notes ?? []).map((note) => `    ${note}`),
               ...(unwritten.length > 0 ? [`  ✗ not written into the service: ${unwritten.join(', ')} (${ensured.detail ?? 'the service was left as it is'}); \`${invocation()} daemon install\` from this shell writes it`] : []),
             ]
           : ensured.outcome === 'opted_out'
@@ -310,6 +314,7 @@ async function runDaemonCmd(sub: string | undefined): Promise<number> {
       console.log(
         `Integration daemon is ON for ${LABEL} (${serviceLabel()}): a peer's message starts one headless Codex run with profile ${profile} (${describeRunProfileOrigin(switches)}) while this machine is up — ${profileSummary(profile)}.${off !== null ? ` ${off}=off is kept: it holds no socket until a command sets ${INTEGRATION_ENV}=on.` : ''}`,
       )
+      for (const note of r.notes ?? []) console.log(note)
       return 0
     }
     case 'disable':

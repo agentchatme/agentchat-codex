@@ -49,7 +49,7 @@ export function installFakeCodex(root: string, version = '0.154.0'): FakeCodex {
       '}',
       "if (args[0] === 'exec') {",
       "  const stdin = args[args.length - 1] === '-' ? fs.readFileSync(0, 'utf8') : null",
-      "  const record = { argv: args, cwd: process.cwd(), env: { CODEX_HOME: process.env.CODEX_HOME, AGENTCHAT_API_KEY: process.env.AGENTCHAT_API_KEY }, stdinIsTTY: process.stdin.isTTY === true, stdin }",
+      "  const record = { argv: args, cwd: process.cwd(), env: { CODEX_HOME: process.env.CODEX_HOME, AGENTCHAT_API_KEY: process.env.AGENTCHAT_API_KEY, AGENTCHAT_LISTENER_RUN: process.env.AGENTCHAT_LISTENER_RUN }, stdinIsTTY: process.stdin.isTTY === true, stdin }",
       "  if (process.env.FAKE_CODEX_RECORD) fs.appendFileSync(process.env.FAKE_CODEX_RECORD, JSON.stringify(record) + '\\n')",
       "  const mode = process.env.FAKE_CODEX_RUN || 'ok'",
       "  if (mode === 'nostart') process.exit(2)",
